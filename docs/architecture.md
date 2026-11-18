@@ -27,3 +27,15 @@ Boltz / AlphaFold / Chai / ...
   execution translations.
 - **`models/<name>`** contains registry metadata and provenance: a validated
   manifest plus model documentation.
+
+## Operation contracts
+
+Operations are described by versioned, serializable **contracts** (see
+[operation-contracts.md](operation-contracts.md)). Structural types and the pure metadata
+validators live in `@moldesk/adapters`; each adapter owns its semantic metadata in
+`src/<model>/operation.ts`. `@moldesk/core` (`src/operations/`) assembles each model contract from that
+metadata plus the adapter's existing parameter descriptors and the registry manifest, validates it,
+holds the registry and computes fingerprints. Dependencies run one way: adapters never import core.
+
+The contracts are metadata only. The workflow engine still has its own three-operation catalog;
+migrating workflows onto the shared contracts, a generic runner and tool integration are later steps.

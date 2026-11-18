@@ -101,6 +101,13 @@ export interface ModelAdapterDefinition {
   readonly modelName: string;
   /** Params this model accepts via `--param key=value`; empty/omitted if none. */
   readonly params?: ParamDescriptor[];
+  /**
+   * Adapter-owned semantic metadata for the shared operation contract (input/output semantics,
+   * cardinality, dynamic-default names, policies). Optional so injected/test adapters stay
+   * source-compatible; every compiled catalog adapter must supply it, which `validateAdapterCatalog`
+   * enforces. Core assembles the full contract from this plus `params` and the registry manifest.
+   */
+  readonly operation?: import("./operation-contract.js").ModelOperationMetadata;
   validateInput(inputPath: string): Promise<void>;
   installPlan(context: InstallContext): Promise<InstallPlan>;
   command(context: RunContext): Promise<import("@moldesk/registry").CommandSpec>;
@@ -148,6 +155,35 @@ export interface ModelAdapterDefinition {
 }
 
 export { adapterCatalog, getAdapter, hasAdapter, validateAdapterCatalog } from "./catalog.js";
+export {
+  MODEL_OPERATION_POLICIES,
+  OPERATION_CACHE_IDENTITY_COMPONENTS,
+  OPERATION_DANGEROUS_KEYS,
+  OPERATION_EXTENSION_PATTERN,
+  OPERATION_FILE_SEMANTICS,
+  OPERATION_SAFE_IDENTIFIER,
+  isOperationPlainObject,
+  validateModelOperationMetadata,
+  validateOperationParameterDescriptors,
+  validateOperationPlainData,
+  validateOperationPolicies,
+} from "./operation-contract.js";
+export type {
+  ModelOperationContract,
+  ModelOperationMetadata,
+  ModelOperationOutputMetadata,
+  OperationCompanionContract,
+  OperationContract,
+  OperationContractBase,
+  OperationFileSemantic,
+  OperationInputContract,
+  OperationJsonValue,
+  OperationOutputCollection,
+  OperationParameterDefaults,
+  OperationPolicies,
+  OperationValueDescriptor,
+  ToolOperationContract,
+} from "./operation-contract.js";
 export { ReportBuilder } from "./visualization.js";
 export { validateParams, type ParamValidationResult } from "./params.js";
 

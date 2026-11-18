@@ -15,6 +15,7 @@ import type {
   VerificationResult,
 } from "../index.js";
 import { collectGlobOutputs } from "../outputs.js";
+import { openddeOperation } from "./operation.js";
 import { describeOpenDdeVisualization } from "./visualization.js";
 
 /**
@@ -499,6 +500,7 @@ async function exportPdb(context: RunContext, cifPaths: string[]): Promise<void>
 
 export const openddeAdapter: ModelAdapterDefinition = {
   modelName: "opendde",
+  operation: openddeOperation,
   params: PARAMS,
 
   async validateInput(inputPath: string): Promise<void> {

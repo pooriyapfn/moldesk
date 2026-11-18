@@ -14,6 +14,7 @@ import type {
   VerificationResult,
 } from "../index.js";
 import { collectGlobOutputs } from "../outputs.js";
+import { diffdockOperation } from "./operation.js";
 import { describeDiffDockVisualization } from "./visualization.js";
 
 /**
@@ -401,6 +402,7 @@ function so3CacheDir(assetsDir: string): string {
 
 export const diffdockAdapter: ModelAdapterDefinition = {
   modelName: "diffdock",
+  operation: diffdockOperation,
   params: PARAMS,
 
   async validateInput(inputPath: string): Promise<void> {

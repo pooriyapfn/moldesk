@@ -294,3 +294,32 @@ export type {
   WorkflowStatusView,
   WorkflowStepSummary,
 } from "./workflows/execute.js";
+
+export {
+  BUILTIN_TOOL_OPERATION_CONTRACTS,
+  createModelOperationContract,
+  createOperationRegistry,
+  getModelOperationContract,
+  getOperationContract,
+  operationContractCatalog,
+  operationContractFingerprint,
+  validateOperationContract,
+} from "./operations/index.js";
+export type {
+  CreateOperationRegistryOptions,
+  ModelOperationContract,
+  ModelOperationMetadata,
+  ModelOperationOutputMetadata,
+  OperationCompanionContract,
+  OperationContract,
+  OperationContractBase,
+  OperationFileSemantic,
+  OperationInputContract,
+  OperationJsonValue,
+  OperationOutputCollection,
+  OperationParameterDefaults,
+  OperationPolicies,
+  OperationRegistry,
+  OperationValueDescriptor,
+  ToolOperationContract,
+} from "./operations/index.js";

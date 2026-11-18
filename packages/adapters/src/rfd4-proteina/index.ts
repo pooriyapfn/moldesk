@@ -5,6 +5,7 @@ import { MoldeskError } from "@moldesk/registry";
 import { runCommand, type CompanionInputRef } from "@moldesk/runtime";
 import type { InstallContext, ModelAdapterDefinition, ParamDescriptor, RunContext } from "../index.js";
 import { collectGlobOutputs } from "../outputs.js";
+import { rfd4ProteinaOperation } from "./operation.js";
 import { companionRefs, fail, readSpec, resolvedSpecJson, specInputs, type ParsedSpec } from "./spec.js";
 import { assertValidMmcif } from "./structure.js";
 import { describeRfd4ProteinaVisualization } from "./visualization.js";
@@ -185,6 +186,7 @@ print('RFD4-Proteina verified', flush=True)
 
 export const rfd4ProteinaAdapter: ModelAdapterDefinition = {
   modelName: MODEL_NAME,
+  operation: rfd4ProteinaOperation,
   params: PARAMS,
   /** A random default is chosen once, up front, so local and cloud runs record the same effective seed. */
   resolveParamDefaults() {

@@ -4,6 +4,7 @@ import { MoldeskError, type OutputSpec } from "@moldesk/registry";
 import { runCommand, type CompanionInputRef } from "@moldesk/runtime";
 import type { ModelAdapterDefinition, RunContext, InstallContext } from "../index.js";
 import { collectGlobOutputs } from "../outputs.js";
+import { bindcraft2Operation } from "./operation.js";
 import { describeBindCraft2Visualization } from "./visualization.js";
 
 const MODALITIES = ["binder", "peptide", "cyclic_peptide", "VHH", "ARP"];
@@ -228,6 +229,7 @@ print(json.dumps({'attempted': int(attempted), 'accepted': int(accepted), 'reque
 
 export const bindcraft2Adapter: ModelAdapterDefinition = {
   modelName: "bindcraft2",
+  operation: bindcraft2Operation,
   params: [
     { name: "modality", type: "string", enum: MODALITIES, description: "Binder format" },
     { name: "number_of_final_designs", type: "number", min: 1, description: "Requested accepted designs" },

@@ -1,0 +1,160 @@
+# Operation contracts
+
+Operation contracts are **versioned, serializable metadata** that describe what an operation takes
+and produces. They are the shared description that later workflow planning, a generic runner and
+tool integrations will consume.
+
+> **Metadata, not execution.** This layer contains no executor and does not make anything newly
+> runnable. Nine shared descriptors exist today, while the workflow engine still executes only its
+> three legacy operations (`moldesk/import-structure@1`, `moldesk/structure-analysis@1`,
+> `moldesk/boltz@1`). The two catalogs are intentionally separate until the workflow migration
+> (architecture step 3). Workflow YAML does **not** accept the native model IDs below.
+
+## IDs and versions
+
+| Thing | Meaning |
+| --- | --- |
+| `schemaVersion: 1` | Version of the contract *document shape*. |
+| `@1` in an ID | Version of the operation's *public meaning*. |
+| `modelVersion`, `adapterVersion` | Manifest provenance only. |
+
+Native model contracts (file inputs, complete output collections):
+
+```text
+moldesk/model/bindcraft2@1      moldesk/model/ligandmpnn@1     moldesk/model/rfd4-proteina@1
+moldesk/model/boltz@1           moldesk/model/opendde@1
+moldesk/model/diffdock@1        moldesk/model/proteinmpnn@1
+```
+
+CPU tool contracts (existing meanings): `moldesk/import-structure@1`, `moldesk/structure-analysis@1`.
+
+`moldesk/boltz@1` is **not** reused: it means one inline protein sequence in and exactly one protein
+structure out, and stays exclusively in the legacy workflow catalog.
+
+## Ownership
+
+- `@moldesk/adapters` owns the structural types (`src/operation-contract.ts`) and the pure
+  metadata validators.
+- Each adapter owns its *semantic* metadata in `src/<model>/operation.ts`: output semantic types,
+  formats, cardinality and the names of dynamically defaulted parameters.
+- The **manifest** stays the source of truth for input extensions, output IDs/globs/requiredness and
+  model/adapter versions. **`adapter.params`** stays the source of truth for parameter descriptors.
+  The adapter hooks stay the source of truth for default resolution, validation, companion discovery,
+  commands and output collection.
+- `@moldesk/core` (`src/operations/`) assembles contracts, validates them, keeps the registry and
+  computes fingerprints. Adapters never import core.
+
+## Shape
+
+See `packages/adapters/src/operation-contract.ts`. A contract is a `ModelOperationContract`
+(`kind: "model"`, local `runModel` runner, Python runtime, `installation: "ready"`) or a
+`ToolOperationContract` (`kind: "tool"`, local `core-tool` handler key, `installation: "none"`).
+`runner`/`handler` strings are declarative identifiers, never commands or import paths.
+
+- **Inputs** are typed ports. A value is either a `file` (semantic + lowercase dotted extensions such
+  as `.cif`) or an inline `value` (`protein_sequence` / `json`). Extensions are not the workflow
+  storage tokens `mmcif`/`pdb`.
+- **Outputs** are always named **collections** with `minItems` (1 if the manifest output is required,
+  else 0), an optional `maxItems` (1 for cardinality `one`; omitted for `many`, never infinity), and a
+  `source` (`model-output` id + glob, or `tool-result`). A `.fa` output is a *sequence file* that can
+  hold many FASTA records, not an inline `protein_sequence`. Generic structures are `structure`
+  files; `containsProtein` is asserted only where an operation guarantees it. Nothing is inferred from
+  filename sorting, extension alone, the first collected file or plural spelling, and no output is
+  silently selected or dropped.
+- **Parameters** copy `adapter.params` verbatim (`type`, bounds, `integer`, `enum`, `default`,
+  `randomDefault`, …). `parameterDefaults.dynamic` names parameters whose real default comes from
+  `resolveParamDefaults` at execution preflight; `random` lists `randomDefault` parameters (a subset
+  of `dynamic`). Contract creation never calls `resolveParamDefaults`, so Boltz `accelerator`/
+  `write_full_pae`, OpenDDE `device` and the RFD4 `seed` carry **no** invented static default.
+  Execution precedence is unchanged: supplied value, adapter-resolved default, static default,
+  then `validateParams`.
+- **Companions**: `discovery` is `adapter-hook` when the adapter has `resolveCompanionInputs`
+  (BindCraft2, DiffDock, OpenDDE, RFD4-Proteina) and `none` otherwise (Boltz, LigandMPNN,
+  ProteinMPNN). `scope` is always `declared-only`; `none` does *not* claim an arbitrary Boltz YAML is
+  hermetic or that files it references are already snapshotted. Later integrations must snapshot and
+  SHA-256 the primary input and every declared companion.
+- **Policies** are declarations for later executor integration; nothing consumes them yet. Models:
+  caching disabled, interrupted attempts `block` (an unresolved attempt may still have a live child),
+  completed outputs `verify-before-reuse`, manual retry, signal-propagating cancellation,
+  managed-output-directory confinement, `sha256-and-size` integrity, integration-owned
+  associations (no generic pairing algorithm exists). The two CPU tools are content-addressed with
+  restartable interrupted attempts.
+
+## Immutability
+
+Assembled contracts are cloned from their sources and recursively frozen. Adapter `params`,
+manifests and hooks are never frozen or mutated.
+
+## Fingerprint
+
+`operationContractFingerprint(contract)` is the lowercase SHA-256 of canonical JSON (object keys
+sorted locale-independently, `undefined` optionals omitted, array order preserved) of the whole
+validated contract. It identifies a **descriptor** only. It is not a result-cache key, plan ID,
+approval signature or environment fingerprint, and excludes resolved defaults, random values, time,
+paths and machine state. (`hash.ts`'s `digest` is untouched.)
+
+## Public API (`@moldesk/core`)
+
+| API | Purpose |
+| --- | --- |
+| `operationContractCatalog()` | All contracts, sorted by ID (lazily built default registry). |
+| `getOperationContract(id)` / `getModelOperationContract(name)` | Lookup; unknown → `undefined`. |
+| `createOperationRegistry({ manifests, adapters, tools? })` | Explicit dependency-injected registry. Omitted `tools` = the two built-ins; `[]` = none. |
+| `createModelOperationContract(manifest, adapter)` | Assemble one model contract. |
+| `validateOperationContract(value)` | Pure diagnostics for any untrusted contract. |
+| `operationContractFingerprint(contract)` | Descriptor fingerprint. |
+| `BUILTIN_TOOL_OPERATION_CONTRACTS` | The two CPU tool descriptors. |
+
+Invalid assembly throws `MoldeskError` with code `INVALID_OPERATION_CONTRACT`. Types and validators
+(`validateModelOperationMetadata`, `validateOperationParameterDescriptors`) are exported from
+`@moldesk/adapters`.
+
+## Examples (abridged: parameters and policy blocks shortened)
+
+ProteinMPNN: a `.pdb` structure file in, a collection of FASTA files out.
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "moldesk/model/proteinmpnn@1",
+  "kind": "model",
+  "model": { "name": "proteinmpnn", "modelVersion": "v_48_020", "adapterVersion": "0.1.0" },
+  "execution": { "backend": "local", "runner": "runModel", "runtime": "python" },
+  "requirements": { "installation": "ready" },
+  "inputs": [
+    { "name": "input", "value": { "kind": "file", "semantic": "structure", "formats": [".pdb"] }, "required": true }
+  ],
+  "outputs": [
+    {
+      "name": "sequences",
+      "value": { "kind": "file", "semantic": "sequence", "formats": [".fa"] },
+      "minItems": 1,
+      "source": { "kind": "model-output", "id": "sequences", "glob": "seqs/*.fa" }
+    }
+  ],
+  "parameters": ["…copied from adapter.params…"],
+  "parameterDefaults": { "dynamic": [], "random": [], "resolution": "execution-preflight" },
+  "companions": { "discovery": "none", "scope": "declared-only", "snapshot": "primary-and-declared-companions", "identity": "primary-and-declared-companion-sha256" }
+}
+```
+
+Boltz: native job/FASTA input, five output groups, unresolved platform defaults.
+
+```json
+{
+  "id": "moldesk/model/boltz@1",
+  "kind": "model",
+  "inputs": [
+    { "name": "input", "value": { "kind": "file", "semantic": "model_input", "formats": [".yaml", ".yml", ".fasta"] }, "required": true }
+  ],
+  "outputs": [
+    { "name": "structures", "value": { "kind": "file", "semantic": "structure", "formats": [".cif"] }, "minItems": 1, "source": { "kind": "model-output", "id": "structures", "glob": "boltz_results_*/predictions/*/*.cif" } },
+    { "name": "confidence", "value": { "kind": "file", "semantic": "json", "formats": [".json"] }, "minItems": 1, "source": { "kind": "model-output", "id": "confidence", "glob": "boltz_results_*/predictions/*/confidence_*.json" } },
+    { "name": "affinity", "minItems": 0, "…": "json, optional" },
+    { "name": "pae", "minItems": 0, "…": "array (.npz), optional" },
+    { "name": "plddt", "minItems": 0, "…": "array (.npz), optional" }
+  ],
+  "parameterDefaults": { "dynamic": ["accelerator", "write_full_pae"], "random": [], "resolution": "execution-preflight" },
+  "companions": { "discovery": "none", "scope": "declared-only", "…": "…" }
+}
+```

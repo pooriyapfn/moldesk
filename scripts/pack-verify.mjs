@@ -261,9 +261,68 @@ try {
     throw new Error(`moldesk visualizer update did not behave as specified: ${JSON.stringify(updated)}`);
   }
 
+  // Shared operation contracts are metadata only: from the installed tarballs they must assemble
+  // without any model installation, GPU, inference, download or credentials.
+  const contractProbe = `
+    const core = await import("@moldesk/core");
+    const adapters = await import("@moldesk/adapters");
+    const fail = (message) => { throw new Error(message); };
+    for (const name of ["operationContractCatalog", "getOperationContract", "getModelOperationContract", "createOperationRegistry", "createModelOperationContract", "validateOperationContract", "operationContractFingerprint", "listAvailableModels"]) {
+      if (typeof core[name] !== "function") fail("@moldesk/core is missing export " + name);
+    }
+    for (const name of ["validateModelOperationMetadata", "validateOperationParameterDescriptors"]) {
+      if (typeof adapters[name] !== "function") fail("@moldesk/adapters is missing export " + name);
+    }
+    if (adapters.MODEL_OPERATION_POLICIES?.cache?.mode !== "disabled") fail("MODEL_OPERATION_POLICIES missing from @moldesk/adapters");
+    const catalog = core.operationContractCatalog();
+    const ids = catalog.map((contract) => contract.id);
+    const expectedModels = ${JSON.stringify(expected)}.map((name) => "moldesk/model/" + name + "@1");
+    if (new Set(ids).size !== 9 || ids.length !== 9) fail("Expected nine unique contracts, got " + ids.join(","));
+    for (const id of [...expectedModels, "moldesk/import-structure@1", "moldesk/structure-analysis@1"]) {
+      if (!ids.includes(id)) fail("Missing operation contract " + id);
+    }
+    const manifests = new Map(core.listAvailableModels().map((manifest) => [manifest.name, manifest]));
+    for (const [name, adapter] of Object.entries(adapters.adapterCatalog)) {
+      if (!adapter.operation) fail("Installed adapter " + name + " has no operation metadata");
+      const contract = core.getModelOperationContract(name);
+      const manifest = manifests.get(name);
+      if (JSON.stringify(contract.parameters) !== JSON.stringify(adapter.params ?? [])) fail(name + " parameters differ from its adapter");
+      if (JSON.stringify(contract.outputs.map((output) => output.name)) !== JSON.stringify(manifest.outputs.map((output) => output.id))) fail(name + " outputs differ from its manifest");
+      if (JSON.stringify(contract.outputs.map((output) => output.minItems)) !== JSON.stringify(manifest.outputs.map((output) => (output.required ? 1 : 0)))) fail(name + " requiredness differs from its manifest");
+    }
+    const outputsOf = (name) => core.getModelOperationContract(name).outputs;
+    const mpnn = core.getModelOperationContract("proteinmpnn");
+    if (mpnn.inputs[0].value.kind !== "file" || mpnn.inputs[0].value.formats.join() !== ".pdb") fail("ProteinMPNN input is not a .pdb file");
+    if (outputsOf("proteinmpnn").length !== 1 || outputsOf("proteinmpnn")[0].value.semantic !== "sequence" || outputsOf("proteinmpnn")[0].value.kind !== "file") fail("ProteinMPNN output is not a FASTA file collection");
+    if (outputsOf("proteinmpnn")[0].value.formats.join() !== ".fa" || outputsOf("proteinmpnn")[0].maxItems !== undefined) fail("ProteinMPNN must expose a collection of .fa files");
+    if (outputsOf("boltz").length !== 5) fail("Boltz should expose five output groups");
+    if (outputsOf("opendde").length !== 6) fail("OpenDDE should expose six output groups");
+    const seed = core.getModelOperationContract("rfd4-proteina");
+    const seedParam = seed.parameters.find((param) => param.name === "seed");
+    if (!seedParam?.randomDefault || "default" in seedParam || seed.parameterDefaults.random.join() !== "seed" || seed.parameterDefaults.dynamic.join() !== "seed") fail("RFD4 seed must stay a random dynamic declaration");
+    for (const contract of catalog) {
+      if (JSON.stringify(JSON.parse(JSON.stringify(contract))) !== JSON.stringify(contract)) fail(contract.id + " is not serializable");
+      if (core.validateOperationContract(contract).length !== 0) fail(contract.id + " does not validate");
+      const first = core.operationContractFingerprint(contract);
+      if (!/^[0-9a-f]{64}$/.test(first) || first !== core.operationContractFingerprint(contract)) fail(contract.id + " fingerprint is unstable");
+    }
+    const legacy = core.workflowOperationCatalog().map((operation) => operation.uses);
+    if (legacy.join() !== "moldesk/import-structure@1,moldesk/structure-analysis@1,moldesk/boltz@1") fail("Legacy workflow catalog changed: " + legacy.join());
+    console.log("operation-contracts-ok");
+  `;
+  const contractOutput = execFileSync("node", ["--input-type=module", "-e", contractProbe], {
+    cwd: installDir,
+    env,
+    encoding: "utf-8",
+  });
+  if (!contractOutput.includes("operation-contracts-ok")) {
+    throw new Error(`Installed operation contract smoke check failed: ${contractOutput}`);
+  }
+
   console.log(`Installed package manifests OK: ${manifests.join(", ")}`);
   console.log("Installed moldesk view generated a self-contained report from an unrelated cwd.");
   console.log("Installed moldesk CLI works from an unrelated cwd.");
+  console.log("Installed shared operation contracts: 9 contracts (7 models, 2 tools).");
   console.log("pack:verify passed");
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
