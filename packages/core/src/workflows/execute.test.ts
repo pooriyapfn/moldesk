@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { listAvailableModels } from "@moldesk/registry";
 import { getMoldeskPaths, modelInstallDir, type ExecuteRequest, type MoldeskPaths } from "@moldesk/runtime";
@@ -17,6 +19,7 @@ import {
   executeWorkflowRun,
   getWorkflowArtifacts,
   getWorkflowStatus,
+  pruneWorkflowData,
   resumeWorkflowRun,
   startWorkflowRun,
   submitWorkflowRun,
@@ -115,7 +118,7 @@ function crashAtFinish(nth: number, after?: (call: number) => void) {
   });
 }
 
-function installFakeBoltz(paths: MoldeskPaths, fingerprint = `python-${"a".repeat(64)}`): void {
+function installFakeBoltz(paths: MoldeskPaths, fingerprint = `python-${"a".repeat(64)}`): string {
   const manifest = listAvailableModels().find((entry) => entry.name === "boltz")!;
   const installDir = modelInstallDir(manifest.name, manifest.modelVersion, fingerprint, { MOLDESK_HOME: paths.home });
   fs.mkdirSync(installDir, { recursive: true });
@@ -158,6 +161,7 @@ function installFakeBoltz(paths: MoldeskPaths, fingerprint = `python-${"a".repea
   };
   fs.writeFileSync(path.join(installDir, "installation.json"), JSON.stringify(record));
   writeInstallState({ schemaVersion: 1, installations: [record] }, paths);
+  return installDir;
 }
 
 const SEQUENCE = "TTCCPSIVARSNFNVCRLPGTPEAICATYTGCIIIPGATCPGDYAN";
@@ -206,6 +210,7 @@ describe("workflow execution", () => {
     const envelope = JSON.parse(fs.readFileSync(path.join(summary.runDir, report.relativePath), "utf8"));
     expect(envelope.kind).toBe("moldesk.analysis");
     expect(envelope.input.sha256).toBe(planned.inputs.structure!.sha256);
+    expect(fs.readFileSync(path.join(summary.runDir, "workflow.yaml"), "utf8")).toBe(source);
 
     const duplicate = submitWorkflowRun(approval.approvalId, { paths });
     expect(duplicate).toMatchObject({ runId: submitted.runId, duplicate: true });
@@ -215,7 +220,7 @@ describe("workflow execution", () => {
     expect(getWorkflowStatus(submitted.runId, { paths }).run.status).toBe("succeeded");
   });
 
-  it("serves identical CPU steps from the cross-run cache", async () => {
+  it("serves identical CPU steps from the cross-run cache with current-run report provenance", async () => {
     const paths = tempPaths();
     const source = fs.readFileSync(path.join(EXAMPLES, "structure-analysis.yaml"), "utf8");
 
@@ -225,9 +230,24 @@ describe("workflow execution", () => {
     expect(first.summary.status).toBe("succeeded");
     expect(second.summary.status).toBe("succeeded");
     expect(second.summary.steps.map((step) => step.status)).toEqual(["cached", "cached"]);
-    expect(second.summary.artifacts.map((artifact) => artifact.sha256)).toEqual(
-      first.summary.artifacts.map((artifact) => artifact.sha256),
-    );
+
+    const firstImport = first.summary.artifacts.find((artifact) => artifact.type === "protein_structure")!;
+    const secondImport = second.summary.artifacts.find((artifact) => artifact.type === "protein_structure")!;
+    const firstReport = first.summary.artifacts.find((artifact) => artifact.type === "json")!;
+    const secondReport = second.summary.artifacts.find((artifact) => artifact.type === "json")!;
+    expect(secondImport.sha256).toBe(firstImport.sha256);
+
+    const firstEnvelope = JSON.parse(fs.readFileSync(path.join(first.summary.runDir, firstReport.relativePath), "utf8"));
+    const secondPath = path.join(second.summary.runDir, secondReport.relativePath);
+    const secondEnvelope = JSON.parse(fs.readFileSync(secondPath, "utf8"));
+    expect(secondEnvelope.result).toEqual(firstEnvelope.result);
+    expect(secondEnvelope.input.path).toBe(path.join(second.submitted.runDir, "steps/import/attempt-1/structure.pdb"));
+    expect(secondEnvelope.input.path).not.toBe(firstEnvelope.input.path);
+
+    // The materialized report is hashed and sized after rewriting its provenance.
+    expect(secondReport.sha256).toBe(digestFile(secondPath));
+    expect(secondReport.sizeBytes).toBe(fs.statSync(secondPath).size);
+    expect(secondReport.sha256).not.toBe(firstReport.sha256);
   });
 
   it("rejects a file that changed between planning and submission", async () => {
@@ -283,6 +303,95 @@ describe("workflow execution", () => {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
   }, 20000);
+
+  describe("approval and input integrity", () => {
+    it("refuses an approval for a different plan before staging or consuming it", () => {
+      const paths = tempPaths();
+      const source = exampleSource();
+      const planned = planWorkflow(source, { inputs: { structure: FIXTURE }, paths });
+      storeWorkflowPlan(source, planned.plan!, { paths });
+      const approval = createWorkflowApproval(planned.plan!.planId, { paths });
+
+      expect(() => submitWorkflowRun(approval.approvalId, { paths, planId: "f".repeat(64) })).toThrow(
+        expect.objectContaining({ code: "WORKFLOW_APPROVAL_PLAN_MISMATCH" }),
+      );
+      const store = WorkflowStore.open(paths);
+      try {
+        expect(store.getApproval(approval.approvalId)).toMatchObject({ runId: null, consumedAt: null });
+        expect(store.getRun("f".repeat(64))).toBeUndefined();
+      } finally {
+        store.close();
+      }
+    });
+
+    it("rejects a Studio submission whose input is outside the current workspace", () => {
+      const paths = tempPaths();
+      const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "moldesk-workflow-workspace-"));
+      temporaries.push(workspace);
+      const input = path.join(workspace, "1CRN.pdb");
+      fs.copyFileSync(FIXTURE, input);
+      const other = fs.mkdtempSync(path.join(os.tmpdir(), "moldesk-workflow-other-"));
+      temporaries.push(other);
+      const source = exampleSource();
+      const planned = planWorkflow(source, { inputs: { structure: input }, workspaceRoot: workspace, paths });
+      expect(planned.valid, JSON.stringify(planned.diagnostics)).toBe(true);
+      storeWorkflowPlan(source, planned.plan!, { paths });
+      const approval = createWorkflowApproval(planned.plan!.planId, { paths });
+
+      expect(() => submitWorkflowRun(approval.approvalId, { paths, workspaceRoot: other })).toThrow(
+        expect.objectContaining({ code: "WORKFLOW_INPUT_OUTSIDE_WORKSPACE" }),
+      );
+    });
+
+    it("rejects a staged input snapshot whose bytes changed after submission", async () => {
+      const paths = tempPaths();
+      const { submitted } = submitApproved(paths, exampleSource());
+      fs.appendFileSync(path.join(submitted.runDir, "inputs/structure.pdb"), "\nREM tampered snapshot\n");
+
+      await expect(executeWorkflowRun(submitted.runId, { paths })).rejects.toMatchObject({
+        code: "WORKFLOW_INPUT_CHANGED",
+      });
+      expect(attempts(paths, submitted.runId).every((attempt) => attempt.status === "pending")).toBe(true);
+    });
+
+    it("rejects a staged scalar value that no longer matches the plan", async () => {
+      const paths = tempPaths();
+      installFakeBoltz(paths);
+      const source = exampleSource("boltz-analysis.yaml");
+      const planned = planWorkflow(source, { inputs: { sequence: SEQUENCE }, paths });
+      expect(planned.valid, JSON.stringify(planned.diagnostics)).toBe(true);
+      storeWorkflowPlan(source, planned.plan!, { paths });
+      const approval = createWorkflowApproval(planned.plan!.planId, { paths });
+      const submitted = submitWorkflowRun(approval.approvalId, { paths });
+      fs.writeFileSync(path.join(submitted.runDir, "inputs/sequence.txt"), "AAAA");
+
+      await expect(executeWorkflowRun(submitted.runId, { paths })).rejects.toMatchObject({
+        code: "WORKFLOW_INPUT_CHANGED",
+      });
+    });
+
+    it("resumes from verified snapshots after the original inputs are moved", async () => {
+      const paths = tempPaths();
+      const work = fs.mkdtempSync(path.join(os.tmpdir(), "moldesk-workflow-moved-"));
+      temporaries.push(work);
+      const original = path.join(work, "1CRN.pdb");
+      fs.copyFileSync(FIXTURE, original);
+      const source = exampleSource();
+      const planned = planWorkflow(source, { inputs: { structure: original }, paths });
+      storeWorkflowPlan(source, planned.plan!, { paths });
+      const approval = createWorkflowApproval(planned.plan!.planId, { paths });
+      const submitted = submitWorkflowRun(approval.approvalId, { paths });
+
+      const crash = crashAtFinish(2);
+      await expect(executeWorkflowRun(submitted.runId, { paths })).rejects.toMatchObject({ code: "WORKFLOW_OWNER_LOST" });
+      crash.mockRestore();
+
+      fs.renameSync(original, path.join(work, "moved-away.pdb"));
+      const resumed = await resumeWorkflowRun(submitted.runId, { paths });
+      expect(resumed.status).toBe("succeeded");
+      expect(resumed.artifacts).toHaveLength(2);
+    });
+  });
 
   describe("crash consistency", () => {
     it("publishes no artifact for an attempt that never reached its status transaction, then closes it on resume", async () => {
@@ -459,6 +568,55 @@ describe("workflow execution", () => {
       });
       expect(getWorkflowStatus(submitted.runId, { paths }).run.ownerId).toBe("remote");
     });
+
+    it("lets only one of two separate processes race a resume to completion", async () => {
+      const paths = tempPaths();
+      const { submitted } = submitApproved(paths, exampleSource());
+      const script = path.join(paths.home, "resume-race.mjs");
+      const moduleUrl = pathToFileURL(path.resolve(import.meta.dirname, "execute.ts")).href;
+      fs.writeFileSync(
+        script,
+        `import { resumeWorkflowRun } from ${JSON.stringify(moduleUrl)};
+const [pathsJson, runId] = process.argv.slice(2);
+try {
+  const summary = await resumeWorkflowRun(runId, { paths: JSON.parse(pathsJson) });
+  console.log(JSON.stringify({ ok: true, status: summary.status }));
+} catch (error) {
+  console.log(JSON.stringify({ ok: false, code: error?.code ?? "UNKNOWN" }));
+}
+`,
+      );
+      const runChild = () =>
+        new Promise<{ code: number | null; output: Array<{ ok: boolean; status?: string; code?: string }> }>((resolve, reject) => {
+          const child = spawn(process.execPath, ["--import", "tsx", script, JSON.stringify(paths), submitted.runId], {
+            cwd: REPO_ROOT,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          let stdout = "";
+          child.stdout.on("data", (chunk) => (stdout += String(chunk)));
+          child.stderr.on("data", () => undefined);
+          child.on("error", reject);
+          child.on("close", (code) => {
+            const output = stdout
+              .split("\n")
+              .filter((line) => line.trim().startsWith("{"))
+              .map((line) => JSON.parse(line) as { ok: boolean; status?: string; code?: string });
+            resolve({ code, output });
+          });
+        });
+
+      const results = await Promise.all([runChild(), runChild()]);
+      for (const result of results) expect(result.code).toBe(0);
+      const outcomes = results.flatMap((result) => result.output);
+      expect(outcomes.length).toBe(2);
+      expect(outcomes.every((outcome) => outcome.ok || outcome.code === "WORKFLOW_OWNER_BUSY")).toBe(true);
+
+      expect(getWorkflowStatus(submitted.runId, { paths }).run.status).toBe("succeeded");
+      expect(attempts(paths, submitted.runId).map((attempt) => [attempt.stepId, attempt.status])).toEqual([
+        ["import", "succeeded"],
+        ["analyze", "succeeded"],
+      ]);
+    }, 30000);
   });
 
   describe("cache", () => {
@@ -508,6 +666,263 @@ describe("workflow execution", () => {
     });
   });
 
+  describe("retention", () => {
+    it("distinguishes a damaged artifact from a pruned one", async () => {
+      const paths = tempPaths();
+      const run = await approvedRun(paths, exampleSource());
+      const artifact = run.summary.artifacts[0]!;
+      fs.rmSync(path.join(run.summary.runDir, artifact.relativePath));
+
+      const views = await getWorkflowArtifacts(run.submitted.runId, { paths });
+      expect(views[0]).toMatchObject({ verified: false, pruned: false });
+    });
+
+    it("reports retention without removal, then prunes cache and terminal artifacts only with apply", async () => {
+      const paths = tempPaths();
+      const run = await approvedRun(paths, exampleSource());
+      const future = new Date(Date.now() + 120 * 24 * 60 * 60 * 1000).toISOString();
+
+      const dry = pruneWorkflowData({ paths, now: future });
+      expect(dry.applied).toBe(false);
+      expect(dry.artifacts).toHaveLength(2);
+      expect(dry.cacheEntries.length).toBeGreaterThan(0);
+      for (const artifact of run.summary.artifacts) {
+        expect(fs.existsSync(path.join(run.summary.runDir, artifact.relativePath))).toBe(true);
+      }
+
+      const applied = pruneWorkflowData({ paths, now: future, apply: true });
+      expect(applied.applied).toBe(true);
+      const views = await getWorkflowArtifacts(run.submitted.runId, { paths });
+      expect(views.map((artifact) => artifact.pruned)).toEqual([true, true]);
+      expect(views.every((artifact) => artifact.verified === false)).toBe(true);
+      for (const artifact of run.summary.artifacts) {
+        expect(fs.existsSync(path.join(run.summary.runDir, artifact.relativePath))).toBe(false);
+      }
+      const cacheRoot = path.join(paths.cache, "workflows");
+      expect(fs.existsSync(cacheRoot) ? fs.readdirSync(cacheRoot) : []).toEqual([]);
+
+      // Run history, plans, approvals and events are preserved.
+      const status = getWorkflowStatus(run.submitted.runId, { paths });
+      expect(status.run.status).toBe("succeeded");
+      expect(status.artifacts).toHaveLength(2);
+      expect(status.events.length).toBeGreaterThan(0);
+    });
+
+    it("retains pending work after EACCES and completes it on a second apply", async () => {
+      const paths = tempPaths();
+      const run = await approvedRun(paths, exampleSource());
+      const artifact = run.summary.artifacts.find((entry) => entry.producerStepId === "import")!;
+      const file = path.join(run.summary.runDir, artifact.relativePath);
+      const parent = path.dirname(file);
+      const future = new Date(Date.now() + 120 * 24 * 60 * 60 * 1000).toISOString();
+
+      fs.chmodSync(parent, 0o500);
+      try {
+        const failed = pruneWorkflowData({ paths, now: future, apply: true });
+        expect(failed.errors).toContainEqual(
+          expect.objectContaining({ kind: "artifact", id: artifact.id }),
+        );
+        expect(failed.removedArtifacts).toBeLessThan(2);
+        expect(fs.existsSync(file)).toBe(true);
+        expect((await getWorkflowArtifacts(run.submitted.runId, { paths })).find((entry) => entry.id === artifact.id))
+          .toMatchObject({ pruned: false });
+      } finally {
+        fs.chmodSync(parent, 0o700);
+      }
+
+      const retried = pruneWorkflowData({ paths, now: future, apply: true });
+      expect(retried.errors).toEqual([]);
+      expect(retried.removedArtifacts).toBeGreaterThanOrEqual(1);
+      expect(fs.existsSync(file)).toBe(false);
+    });
+
+    it("refuses to delete through a symlinked attempt directory and keeps the external file", async () => {
+      const paths = tempPaths();
+      const run = await approvedRun(paths, exampleSource());
+      const artifact = run.summary.artifacts.find((entry) => entry.producerStepId === "import")!;
+      const attemptDir = path.dirname(path.join(run.summary.runDir, artifact.relativePath));
+      const external = fs.mkdtempSync(path.join(os.tmpdir(), "moldesk-prune-external-"));
+      temporaries.push(external);
+      const moved = path.join(external, "attempt");
+      fs.renameSync(attemptDir, moved);
+      fs.symlinkSync(moved, attemptDir);
+      const externalFile = path.join(moved, path.basename(artifact.relativePath));
+
+      const future = new Date(Date.now() + 120 * 24 * 60 * 60 * 1000).toISOString();
+      const result = pruneWorkflowData({ paths, now: future, apply: true });
+      expect(result.errors).toContainEqual(
+        expect.objectContaining({ kind: "artifact", id: artifact.id, code: "WORKFLOW_PRUNE_UNSAFE_PATH" }),
+      );
+      expect(fs.existsSync(externalFile)).toBe(true);
+      expect(result.outcomes.find((outcome) => outcome.id === artifact.id)?.state).toBe("pending");
+    });
+
+    it("refuses to delete through a symlinked run directory", async () => {
+      const paths = tempPaths();
+      const run = await approvedRun(paths, exampleSource());
+      const external = fs.mkdtempSync(path.join(os.tmpdir(), "moldesk-prune-run-"));
+      temporaries.push(external);
+      const moved = path.join(external, "run");
+      fs.renameSync(run.summary.runDir, moved);
+      fs.symlinkSync(moved, run.summary.runDir);
+      const externalFile = path.join(moved, run.summary.artifacts[0]!.relativePath);
+
+      const future = new Date(Date.now() + 120 * 24 * 60 * 60 * 1000).toISOString();
+      const result = pruneWorkflowData({ paths, now: future, apply: true });
+      expect(result.errors.some((error) => error.code === "WORKFLOW_PRUNE_UNSAFE_PATH")).toBe(true);
+      expect(fs.existsSync(externalFile)).toBe(true);
+    });
+
+    it("refuses to delete through a symlinked cache ancestor", async () => {
+      const paths = tempPaths();
+      await approvedRun(paths, exampleSource());
+      const cacheRoot = path.join(paths.cache, "workflows");
+      const key = fs.readdirSync(cacheRoot)[0]!;
+      const external = fs.mkdtempSync(path.join(os.tmpdir(), "moldesk-prune-cache-"));
+      temporaries.push(external);
+      const moved = path.join(external, key);
+      fs.renameSync(path.join(cacheRoot, key), moved);
+      fs.symlinkSync(moved, path.join(cacheRoot, key));
+      const externalFiles = fs.readdirSync(moved);
+
+      const future = new Date(Date.now() + 120 * 24 * 60 * 60 * 1000).toISOString();
+      const result = pruneWorkflowData({ paths, now: future, apply: true });
+      expect(result.errors.some((error) => error.kind === "cache" && error.code === "WORKFLOW_PRUNE_UNSAFE_PATH")).toBe(
+        true,
+      );
+      expect(fs.readdirSync(moved)).toEqual(externalFiles);
+    });
+
+    it("retains a replacement regular file with a different hash", async () => {
+      const paths = tempPaths();
+      const run = await approvedRun(paths, exampleSource());
+      const artifact = run.summary.artifacts.find((entry) => entry.type === "json")!;
+      const file = path.join(run.summary.runDir, artifact.relativePath);
+      fs.writeFileSync(file, "{}\n");
+
+      const future = new Date(Date.now() + 120 * 24 * 60 * 60 * 1000).toISOString();
+      const result = pruneWorkflowData({ paths, now: future, apply: true });
+      expect(result.errors).toContainEqual(
+        expect.objectContaining({ kind: "artifact", id: artifact.id, code: "WORKFLOW_PRUNE_TARGET_CHANGED" }),
+      );
+      expect(fs.readFileSync(file, "utf8")).toBe("{}\n");
+      const view = (await getWorkflowArtifacts(run.submitted.runId, { paths })).find((entry) => entry.id === artifact.id);
+      expect(view).toMatchObject({ pruned: false, verified: false });
+    });
+
+    it("completes an already absent target after validating its parent", async () => {
+      const paths = tempPaths();
+      const run = await approvedRun(paths, exampleSource());
+      const artifact = run.summary.artifacts.find((entry) => entry.producerStepId === "import")!;
+      fs.rmSync(path.join(run.summary.runDir, artifact.relativePath));
+
+      const future = new Date(Date.now() + 120 * 24 * 60 * 60 * 1000).toISOString();
+      const result = pruneWorkflowData({ paths, now: future, apply: true });
+      expect(result.errors).toEqual([]);
+      expect(result.outcomes.find((outcome) => outcome.id === artifact.id)?.state).toBe("completed");
+      expect((await getWorkflowArtifacts(run.submitted.runId, { paths })).find((entry) => entry.id === artifact.id))
+        .toMatchObject({ pruned: true, verified: false });
+    });
+
+    it("recovers a pending deletion when the file vanished before completion was recorded", async () => {
+      const paths = tempPaths();
+      const run = await approvedRun(paths, exampleSource());
+      const artifact = run.summary.artifacts.find((entry) => entry.producerStepId === "import")!;
+      const file = path.join(run.summary.runDir, artifact.relativePath);
+      const future = new Date(Date.now() + 120 * 24 * 60 * 60 * 1000).toISOString();
+      const store = WorkflowStore.open(paths);
+      const planned = store.planPrune(future);
+      store.beginPrune(planned, future);
+      store.close();
+      // Interruption after filesystem removal but before completion was recorded.
+      fs.rmSync(file);
+
+      const retried = pruneWorkflowData({ paths, now: future, apply: true });
+      expect(retried.errors).toEqual([]);
+      expect(retried.outcomes.find((outcome) => outcome.id === artifact.id)?.state).toBe("completed");
+      expect((await getWorkflowArtifacts(run.submitted.runId, { paths })).find((entry) => entry.id === artifact.id))
+        .toMatchObject({ pruned: true, verified: false });
+    });
+
+    it("recomputes normally after a completed cache prune", async () => {
+      const paths = tempPaths();
+      await approvedRun(paths, exampleSource());
+      const future = new Date(Date.now() + 120 * 24 * 60 * 60 * 1000).toISOString();
+      const pruned = pruneWorkflowData({ paths, now: future, apply: true });
+      expect(pruned.removedCacheEntries).toBeGreaterThan(0);
+
+      const recomputed = await approvedRun(paths, exampleSource());
+      expect(recomputed.summary.steps.map((step) => step.status)).toEqual(["succeeded", "succeeded"]);
+      const cached = await approvedRun(paths, exampleSource());
+      expect(cached.summary.steps.map((step) => step.status)).toEqual(["cached", "cached"]);
+    });
+
+    it("supersedes an old cache selection when a new generation is published", async () => {
+      const paths = tempPaths();
+      await approvedRun(paths, exampleSource());
+      const future = new Date(Date.now() + 120 * 24 * 60 * 60 * 1000).toISOString();
+      const store = WorkflowStore.open(paths);
+      try {
+        const planned = store.planPrune(future);
+        const selected = planned.cacheEntries[0]!;
+        const before = store.getCache(selected.cacheKey)!;
+        const cacheDir = path.join(paths.cache, "workflows", selected.cacheKey);
+        const names = before.files.map((file) => file.relativeName);
+
+        const published = store.publishCache(selected.cacheKey, before.files, () => undefined);
+        expect(published.generationId).not.toBe(before.generationId);
+        store.beginPrune(planned, future);
+        const outcome = store.applyCacheDeletion(
+          selected.cacheKey,
+          planned.cacheCutoff,
+          () => {
+            throw new Error("must not remove a refreshed generation");
+          },
+          future,
+        );
+        expect(outcome.state).toBe("superseded");
+        expect(store.getCache(selected.cacheKey)?.generationId).toBe(published.generationId);
+        for (const name of names) expect(fs.existsSync(path.join(cacheDir, name))).toBe(true);
+      } finally {
+        store.close();
+      }
+    });
+
+    it("applies the generation check to pending deletions left by an interrupted apply", async () => {
+      const paths = tempPaths();
+      await approvedRun(paths, exampleSource());
+      const future = new Date(Date.now() + 120 * 24 * 60 * 60 * 1000).toISOString();
+      const first = WorkflowStore.open(paths);
+      const planned = first.planPrune(future);
+      const selected = planned.cacheEntries[0]!;
+      const before = first.getCache(selected.cacheKey)!;
+      first.beginPrune(planned, future);
+      first.close();
+
+      const pruner = WorkflowStore.open(paths);
+      const publisher = WorkflowStore.open(paths);
+      try {
+        const published = publisher.publishCache(selected.cacheKey, before.files, () => undefined);
+        const retryPlan = pruner.planPrune(future);
+        const outcome = pruner.applyCacheDeletion(
+          selected.cacheKey,
+          retryPlan.cacheCutoff,
+          () => {
+            throw new Error("must not remove a refreshed generation");
+          },
+          future,
+        );
+        expect(outcome.state).toBe("superseded");
+        expect(pruner.getCache(selected.cacheKey)?.generationId).toBe(published.generationId);
+        const cacheDir = path.join(paths.cache, "workflows", selected.cacheKey);
+        for (const file of before.files) expect(fs.existsSync(path.join(cacheDir, file.relativeName))).toBe(true);
+      } finally {
+        publisher.close();
+        pruner.close();
+      }
+    });
+  });
+
   describe("Boltz bridge", () => {
     it("renders a single-chain one-sample job and links the verified CIF to analysis", async () => {
       const paths = tempPaths();
@@ -539,6 +954,31 @@ describe("workflow execution", () => {
         expect(childRunId).toEqual(expect.any(String));
         expect(summary.steps.find((step) => step.id === "predict")?.childRunId).toBe(childRunId);
         expect(summary.steps.find((step) => step.id === "analyze")?.childRunId).toBeUndefined();
+      } finally {
+        store.close();
+      }
+    }, 20000);
+
+    it("exposes the child run ID while the model is still running and after it finishes", async () => {
+      const paths = tempPaths();
+      let runId = "";
+      let earlyChildRunId: string | undefined;
+      const { submitted, execute } = boltzRun(paths, {
+        runtimeProvider: boltzProvider((request) => {
+          const view = getWorkflowStatus(runId, { paths });
+          earlyChildRunId = view.steps.find((step) => step.id === "predict")?.childRunId;
+          writeBoltzOutputs(request);
+        }),
+      });
+      runId = submitted.runId;
+      const summary = await execute();
+
+      expect(summary.status).toBe("succeeded");
+      expect(earlyChildRunId).toEqual(expect.any(String));
+      expect(summary.steps.find((step) => step.id === "predict")?.childRunId).toBe(earlyChildRunId);
+      const store = WorkflowStore.open(paths);
+      try {
+        expect(store.latestAttempt(runId, "predict")?.childRunId).toBe(earlyChildRunId);
       } finally {
         store.close();
       }
@@ -608,6 +1048,151 @@ describe("workflow execution", () => {
       expect(summary.error?.code).toBe("WORKFLOW_MODEL_FAILED");
       expect(summary.error?.message).toMatch(/child run /);
       expect(summary.steps.map((step) => step.status)).toEqual(["failed", "skipped"]);
+    });
+
+    it("keeps independent branches runnable when another step fails", async () => {
+      const paths = tempPaths();
+      installFakeBoltz(paths);
+      const source = `apiVersion: moldesk.ai/v1alpha1
+kind: Workflow
+metadata:
+  name: branching
+  version: 0.1.0
+spec:
+  inputs:
+    structure:
+      type: structure_file
+      required: true
+    sequence:
+      type: protein_sequence
+      required: true
+  execution:
+    backend: local
+    cache: false
+    max_parallel: 1
+  steps:
+    - id: predict
+      uses: moldesk/boltz@1
+      with:
+        sequence: \${inputs.sequence}
+      outputs:
+        structure: protein_structure
+    - id: import
+      uses: moldesk/import-structure@1
+      with:
+        file: \${inputs.structure}
+      outputs:
+        structure: protein_structure
+    - id: analyze
+      uses: moldesk/structure-analysis@1
+      needs: [import]
+      with:
+        structure: \${steps.import.outputs.structure}
+      outputs:
+        report: json
+`;
+      const { submitted } = submitApproved(paths, source, { structure: FIXTURE, sequence: SEQUENCE });
+      modelHook.throwError = new MoldeskError({
+        code: "MODEL_PREFLIGHT_REJECTED",
+        message: "Boltz preflight rejected the job.",
+        remediation: "Fix the environment.",
+      });
+      const summary = await executeWorkflowRun(submitted.runId, { paths, runtimeProvider: boltzProvider() });
+
+      expect(summary.status).toBe("failed");
+      expect(summary.error?.code).toBe("MODEL_PREFLIGHT_REJECTED");
+      expect(summary.steps.map((step) => [step.id, step.status])).toEqual([
+        ["predict", "failed"],
+        ["import", "succeeded"],
+        ["analyze", "succeeded"],
+      ]);
+      expect(summary.artifacts.map((artifact) => artifact.producerStepId)).toEqual(["import", "analyze"]);
+    });
+
+    it("records a model installation mismatch as a step failure and keeps independent branches runnable", async () => {
+      const paths = tempPaths();
+      const installDir = installFakeBoltz(paths);
+      const source = `apiVersion: moldesk.ai/v1alpha1
+kind: Workflow
+metadata:
+  name: preflight-branching
+  version: 0.1.0
+spec:
+  inputs:
+    structure:
+      type: structure_file
+      required: true
+    sequence:
+      type: protein_sequence
+      required: true
+  execution:
+    backend: local
+    cache: false
+    max_parallel: 1
+  steps:
+    - id: predict
+      uses: moldesk/boltz@1
+      with:
+        sequence: \${inputs.sequence}
+      outputs:
+        structure: protein_structure
+    - id: import
+      uses: moldesk/import-structure@1
+      with:
+        file: \${inputs.structure}
+      outputs:
+        structure: protein_structure
+    - id: analyze-prediction
+      uses: moldesk/structure-analysis@1
+      needs: [predict]
+      with:
+        structure: \${steps.predict.outputs.structure}
+      outputs:
+        report: json
+    - id: analyze-import
+      uses: moldesk/structure-analysis@1
+      needs: [import]
+      with:
+        structure: \${steps.import.outputs.structure}
+      outputs:
+        report: json
+`;
+      const { submitted } = submitApproved(paths, source, { structure: FIXTURE, sequence: SEQUENCE });
+      fs.rmSync(path.join(installDir, "installation.json"));
+      let calls = 0;
+      const provider = boltzProvider((request) => {
+        calls += 1;
+        writeBoltzOutputs(request);
+      });
+      const failed = await executeWorkflowRun(submitted.runId, { paths, runtimeProvider: provider });
+
+      expect(calls).toBe(0);
+      expect(failed.status).toBe("failed");
+      expect(failed.error?.code).toBe("WORKFLOW_MODEL_INSTALLATION_MISMATCH");
+      expect(failed.error?.message).toContain('Step "predict"');
+      expect(failed.steps.map((step) => [step.id, step.status])).toEqual([
+        ["predict", "failed"],
+        ["import", "succeeded"],
+        ["analyze-prediction", "skipped"],
+        ["analyze-import", "succeeded"],
+      ]);
+      const view = getWorkflowStatus(submitted.runId, { paths });
+      for (const attempt of attempts(paths, submitted.runId)) {
+        const last = view.events.filter((event) => event.attemptId === attempt.attemptId).at(-1);
+        expect(last?.status, attempt.attemptId).toBe(attempt.status);
+      }
+      const beforeResume = attempts(paths, submitted.runId).filter((attempt) =>
+        ["import", "analyze-import"].includes(attempt.stepId),
+      );
+
+      installFakeBoltz(paths);
+      const resumed = await resumeWorkflowRun(submitted.runId, { paths, runtimeProvider: provider });
+      expect(resumed.status).toBe("succeeded");
+      expect(calls).toBe(1);
+      const afterResume = attempts(paths, submitted.runId).filter((attempt) =>
+        ["import", "analyze-import"].includes(attempt.stepId),
+      );
+      expect(afterResume).toEqual(beforeResume);
     });
 
     it("publishes nothing and starts no later step when cancelled during a model step", async () => {

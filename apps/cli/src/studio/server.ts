@@ -18,6 +18,7 @@ import {
   startWorkflowRun,
   storeWorkflowPlan,
   validateWorkflow,
+  type WorkflowExecutionOptions,
 } from "@moldesk/core";
 import { studioPage } from "./page.js";
 
@@ -30,6 +31,7 @@ const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 // Artifact IDs are `<runId>:<stepId>:<output>`.
 const ARTIFACT_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/;
 const APPROVAL_ID = /^[A-Za-z0-9-]{8,64}$/;
+const PLAN_ID = /^[a-f0-9]{64}$/;
 
 type MoldeskPaths = ReturnType<typeof getMoldeskPaths>;
 
@@ -39,6 +41,8 @@ export interface StudioServerOptions {
   paths?: MoldeskPaths;
   env?: NodeJS.ProcessEnv;
   sessionSecret?: string;
+  /** Injected for deterministic execution tests; Studio always supplies its own signal and paths. */
+  execution?: Omit<WorkflowExecutionOptions, "paths" | "signal">;
 }
 
 export interface StudioServer {
@@ -202,6 +206,7 @@ function sendJson(res: http.ServerResponse, status: number, value: unknown): voi
 
 const CONFLICT_CODES = new Set([
   "WORKFLOW_APPROVAL_USED",
+  "WORKFLOW_APPROVAL_PLAN_MISMATCH",
   "WORKFLOW_RUN_CANCELLED",
   "WORKFLOW_OWNER_BUSY",
   "WORKFLOW_INPUT_CHANGED",
@@ -210,6 +215,7 @@ const CONFLICT_CODES = new Set([
 
 function statusForError(code: string): number {
   if (/_NOT_FOUND$/.test(code)) return 404;
+  if (/_PRUNED$/.test(code)) return 410;
   if (CONFLICT_CODES.has(code)) return 409;
   if (code === "WORKFLOW_APPROVAL_REQUIRES_CONFIRMATION") return 403;
   if (code.startsWith("STUDIO_") || code === "WORKFLOW_INVALID" || code === "VALIDATION_FAILED") return 400;
@@ -309,6 +315,13 @@ function wantedArtifact(artifacts: Awaited<ReturnType<typeof getWorkflowArtifact
   if (!artifact) {
     throw studioError("STUDIO_ARTIFACT_NOT_FOUND", `Unknown artifact "${id}" for this run.`, "Refresh the run and choose a listed artifact.");
   }
+  if (artifact.pruned) {
+    throw studioError(
+      "STUDIO_ARTIFACT_PRUNED",
+      `Artifact "${id}" was removed by workflow retention.`,
+      "Rerun the workflow to regenerate this artifact.",
+    );
+  }
   if (!artifact.verified) {
     throw studioError("STUDIO_ARTIFACT_DAMAGED", `Artifact "${id}" is missing or its hash changed.`, "Resume or rerun the workflow and use the new artifact.");
   }
@@ -322,7 +335,26 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
   const previewDir = fs.mkdtempSync(path.join(os.tmpdir(), "moldesk-studio-"));
   const eventStreams = new Set<() => void>();
   const runControllers = new Set<AbortController>();
+  const settlements = new Set<Promise<void>>();
+  let shuttingDown = false;
   let port = options.port ?? 0;
+
+  const track = (promise: Promise<unknown>): void => {
+    const settled = promise.then(
+      () => undefined,
+      () => undefined,
+    );
+    settlements.add(settled);
+    void settled.then(() => settlements.delete(settled));
+  };
+
+  const serviceUnavailable = (res: http.ServerResponse): void => {
+    sendJson(res, 503, {
+      status: "error",
+      code: "STUDIO_SHUTTING_DOWN",
+      message: "Studio is shutting down and no longer accepts new work.",
+    });
+  };
 
   const server = http.createServer((req, res) => {
     void (async () => {
@@ -423,8 +455,17 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
       }
 
       if (req.method === "POST" && pathname === "/api/runs") {
+        if (shuttingDown) {
+          serviceUnavailable(res);
+          return;
+        }
         // Studio never creates approvals: a person approves in a terminal and pastes the receipt.
         const body = (await readBody(req)) as Record<string, unknown>;
+        // Shutdown may have begun while the request body was streaming.
+        if (shuttingDown) {
+          serviceUnavailable(res);
+          return;
+        }
         if (typeof body.approvalId !== "string" || !APPROVAL_ID.test(body.approvalId)) {
           throw studioError(
             "STUDIO_BODY_INVALID",
@@ -432,13 +473,23 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
             "Run `moldesk workflow approve <plan-id> --json` in a terminal and paste the approvalId.",
           );
         }
+        if (typeof body.planId !== "string" || !PLAN_ID.test(body.planId)) {
+          throw studioError(
+            "STUDIO_BODY_INVALID",
+            "The request must include the selected `planId`.",
+            "Plan the workflow, then run it with the approval for that exact plan.",
+          );
+        }
         const controller = new AbortController();
         runControllers.add(controller);
         let started: ReturnType<typeof startWorkflowRun>;
         try {
           started = startWorkflowRun(body.approvalId, {
+            ...options.execution,
             paths,
             signal: controller.signal,
+            planId: body.planId,
+            workspaceRoot,
             onError: (error) => {
               console.error(`Studio workflow run stopped: ${asMoldeskError(error).message}`);
             },
@@ -447,6 +498,7 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
           runControllers.delete(controller);
           throw error;
         }
+        track(started.settled);
         void started.settled.then(() => runControllers.delete(controller));
         sendJson(res, 202, { status: "ok", runId: started.runId, duplicate: started.duplicate });
         return;
@@ -565,12 +617,26 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
 
       const resumeMatch = /^\/api\/runs\/([^/]+)\/resume$/.exec(pathname);
       if (req.method === "POST" && resumeMatch) {
+        if (shuttingDown) {
+          serviceUnavailable(res);
+          return;
+        }
         const runId = pathId(resumeMatch[1]!, "run ID");
+        // Recheck adjacent to starting work; shutdown may have begun during URL parsing.
+        if (shuttingDown) {
+          serviceUnavailable(res);
+          return;
+        }
         const controller = new AbortController();
         // Unknown, cancelled and owner-busy runs throw here, before any 202.
-        const resumed = startWorkflowResume(runId, { paths, signal: controller.signal });
+        const resumed = startWorkflowResume(runId, {
+          ...options.execution,
+          paths,
+          signal: controller.signal,
+        });
         runControllers.add(controller);
-        resumed.done
+        track(resumed.done);
+        void resumed.done
           .catch((error: unknown) => {
             console.error(`Studio failed to resume ${runId}: ${asMoldeskError(error).message}`);
           })
@@ -648,10 +714,12 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
     sessionSecret,
     server,
     async close(): Promise<void> {
+      shuttingDown = true;
+      const closed = new Promise<void>((resolve) => server.close(() => resolve()));
       for (const stop of [...eventStreams]) stop();
       for (const controller of runControllers) controller.abort();
+      while (settlements.size > 0) await Promise.allSettled([...settlements]);
       runControllers.clear();
-      const closed = new Promise<void>((resolve) => server.close(() => resolve()));
       server.closeAllConnections?.();
       await closed;
       fs.rmSync(previewDir, { recursive: true, force: true });

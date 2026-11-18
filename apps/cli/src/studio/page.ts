@@ -135,7 +135,7 @@ export function studioPage(session: string): string {
 <script>
 "use strict";
 const SESSION = ${JSON.stringify(session)};
-const state = { plan: null, declarations: [], selectedStep: null, runId: null, source: null, runActive: false };
+const state = { plan: null, declarations: [], selectedStep: null, runId: null, source: null, runActive: false, revision: 0 };
 
 const $ = (id) => document.getElementById(id);
 const text = (tag, value, className) => {
@@ -184,9 +184,15 @@ function clearPlan() {
   renderPlan();
 }
 
+// Any draft or binding edit invalidates the selected plan and any in-flight Plan response.
+function bumpRevision() {
+  state.revision += 1;
+  clearPlan();
+}
+
 function setDraft(value) {
   $("yaml").value = value;
-  clearPlan();
+  bumpRevision();
   diagnosticList([]);
 }
 
@@ -212,7 +218,7 @@ function renderInputs(declarations) {
     input.placeholder = declaration.type === "protein_sequence" ? "Amino-acid sequence" : "Workspace-relative or absolute file path";
     input.autocomplete = "off";
     if (Object.prototype.hasOwnProperty.call(previous, declaration.name)) input.value = previous[declaration.name];
-    input.addEventListener("input", () => clearPlan());
+    input.addEventListener("input", () => bumpRevision());
     label.append(caption, input);
     root.append(label);
   }
@@ -239,11 +245,14 @@ async function validateDraft() {
 
 async function planDraft() {
   $("plan").disabled = true;
+  const revision = state.revision;
   try {
     const result = await apiJson("/api/plan", {
       method: "POST",
       body: JSON.stringify({ source: $("yaml").value, inputs: collectInputs() })
     });
+    // A draft or binding edit made while planning invalidates this response.
+    if (revision !== state.revision) return;
     diagnosticList(result.diagnostics);
     if (!result.valid || !result.plan) {
       clearPlan();
@@ -253,6 +262,7 @@ async function planDraft() {
     state.selectedStep = result.plan.steps[0] ? result.plan.steps[0].id : null;
     renderPlan();
   } catch (error) {
+    if (revision !== state.revision) return;
     diagnosticList([{ path: "$", code: "REQUEST_FAILED", message: String(error.message || error) }]);
     clearPlan();
   } finally {
@@ -328,9 +338,10 @@ function renderBinding(source) {
 async function startRun() {
   const approvalId = $("approvalId").value.trim();
   if (!state.plan || !approvalId) return;
+  const planId = state.plan.planId;
   $("run").disabled = true;
   try {
-    const result = await apiJson("/api/runs", { method: "POST", body: JSON.stringify({ approvalId }) });
+    const result = await apiJson("/api/runs", { method: "POST", body: JSON.stringify({ approvalId, planId }) });
     $("approvalId").value = "";
     state.runId = result.runId;
     renderRun({ runStatus: "queued", steps: [], artifacts: [], logs: {}, events: [] });
@@ -504,7 +515,7 @@ function downloadDraft() {
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
 
-$("yaml").addEventListener("input", () => { clearPlan(); });
+$("yaml").addEventListener("input", () => { bumpRevision(); });
 $("validate").addEventListener("click", () => { validateDraft(); });
 $("plan").addEventListener("click", () => { planDraft(); });
 $("run").addEventListener("click", () => { startRun(); });

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -6,7 +6,8 @@ import path from "node:path";
 import type Database from "better-sqlite3";
 import { getMoldeskPaths, type MoldeskPaths } from "@moldesk/runtime";
 import { MoldeskError } from "../errors.js";
-import type { WorkflowPlan } from "./compiler.js";
+import { sha256Text } from "../hash.js";
+import { decodeWorkflowSource, type WorkflowPlan, type WorkflowSource } from "./compiler.js";
 import { parseWorkflowDocument } from "./schema.js";
 import type { WorkflowValueType } from "./operations.js";
 
@@ -74,6 +75,8 @@ export interface WorkflowAttemptRecord {
   status: WorkflowStepStatus;
   ownerId: string | null;
   cacheKey: string | null;
+  /** Child model run ID, written as soon as its record is durable and before the provider starts. */
+  childRunId: string | null;
   error: WorkflowErrorInfo | null;
   outputs: WorkflowAttemptOutputs | null;
   startedAt: string | null;
@@ -133,6 +136,7 @@ export interface WorkflowCacheFile {
 
 export interface WorkflowCacheRecord {
   cacheKey: string;
+  generationId: string;
   files: WorkflowCacheFile[];
   createdAt: string;
 }
@@ -155,7 +159,60 @@ export interface RunOwner {
   host: string;
 }
 
-const SCHEMA_VERSION = 1;
+export interface PrunableArtifact {
+  artifactId: string;
+  runId: string;
+  stepId: string;
+  relativePath: string;
+  sha256: string;
+  sizeBytes: number;
+  finishedAt: string | null;
+  /** `pending` entries are retried by the next explicit apply. */
+  deletionState?: WorkflowDeletionState;
+}
+
+export interface PrunableCacheEntry {
+  cacheKey: string;
+  generationId: string;
+  createdAt: string;
+  /** `pending` entries are retried by the next explicit apply. */
+  deletionState?: WorkflowDeletionState;
+}
+
+export type WorkflowDeletionState = "pending" | "completed" | "superseded";
+
+export interface WorkflowPruneOutcome {
+  kind: "artifact" | "cache";
+  id: string;
+  state: WorkflowDeletionState | "skipped";
+  error?: WorkflowErrorInfo;
+}
+
+export interface WorkflowPruneError {
+  kind: "artifact" | "cache";
+  id: string;
+  code: string;
+  message: string;
+}
+
+export interface WorkflowPrunePlan {
+  applied: boolean;
+  cacheCutoff: string;
+  artifactCutoff: string;
+  cacheEntries: PrunableCacheEntry[];
+  artifacts: PrunableArtifact[];
+  outcomes: WorkflowPruneOutcome[];
+  errors: WorkflowPruneError[];
+  removedArtifacts: number;
+  removedCacheEntries: number;
+}
+
+export const CPU_CACHE_RETENTION_DAYS = 30;
+export const TERMINAL_ARTIFACT_RETENTION_DAYS = 90;
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+const SCHEMA_VERSION = 3;
 
 /** Loaded lazily so a platform without a better-sqlite3 binary only breaks workflow commands. */
 function loadDatabase(): typeof Database {
@@ -217,6 +274,7 @@ function toAttempt(row: Row): WorkflowAttemptRecord {
     status: row["status"] as WorkflowStepStatus,
     ownerId: (row["owner_id"] as string | null) ?? null,
     cacheKey: (row["cache_key"] as string | null) ?? null,
+    childRunId: (row["child_run_id"] as string | null) ?? null,
     error: row["error_code"]
       ? { code: row["error_code"] as string, message: row["error_message"] as string }
       : null,
@@ -243,6 +301,25 @@ function toArtifact(row: Row): WorkflowArtifactRecord {
 
 function missing(code: string, message: string, remediation: string): MoldeskError {
   return new MoldeskError({ code, message, remediation });
+}
+
+function deletionErrorInfo(error: unknown): WorkflowErrorInfo {
+  if (error instanceof MoldeskError) return { code: error.code, message: error.message };
+  const code = (error as { code?: unknown } | null)?.code;
+  return {
+    code: typeof code === "string" ? code : "WORKFLOW_PRUNE_REMOVAL_FAILED",
+    message: error instanceof Error ? error.message : String(error),
+  };
+}
+
+function toCache(row: Row | undefined): WorkflowCacheRecord | undefined {
+  if (!row) return undefined;
+  return {
+    cacheKey: row["cache_key"] as string,
+    generationId: row["generation_id"] as string,
+    files: JSON.parse(row["files_json"] as string) as WorkflowCacheFile[],
+    createdAt: row["created_at"] as string,
+  };
 }
 
 export class WorkflowStore {
@@ -314,6 +391,7 @@ export class WorkflowStore {
           status TEXT NOT NULL,
           owner_id TEXT,
           cache_key TEXT,
+          child_run_id TEXT,
           error_code TEXT,
           error_message TEXT,
           output_json TEXT,
@@ -348,8 +426,63 @@ export class WorkflowStore {
         CREATE TABLE IF NOT EXISTS cache_entries (
           cache_key TEXT PRIMARY KEY,
           files_json TEXT NOT NULL,
-          created_at TEXT NOT NULL
+          created_at TEXT NOT NULL,
+          generation_id TEXT
         );
+        CREATE TABLE IF NOT EXISTS artifact_deletions (
+          artifact_id TEXT PRIMARY KEY,
+          run_id TEXT NOT NULL,
+          relative_path TEXT NOT NULL,
+          sha256 TEXT NOT NULL,
+          size_bytes INTEGER NOT NULL,
+          state TEXT NOT NULL,
+          error_code TEXT,
+          error_message TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS cache_deletions (
+          cache_key TEXT PRIMARY KEY,
+          generation_id TEXT NOT NULL,
+          state TEXT NOT NULL,
+          error_code TEXT,
+          error_message TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pruned_artifacts (
+          artifact_id TEXT PRIMARY KEY,
+          run_id TEXT NOT NULL,
+          relative_path TEXT NOT NULL,
+          sha256 TEXT NOT NULL,
+          pruned_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pruned_cache_entries (
+          cache_key TEXT PRIMARY KEY,
+          pruned_at TEXT NOT NULL
+        );
+      `);
+      // Forward migration from schema 1: older databases predate the durable child run link.
+      const attemptColumns = db.pragma("table_info(step_attempts)") as Array<{ name: string }>;
+      if (!attemptColumns.some((column) => column.name === "child_run_id")) {
+        db.exec("ALTER TABLE step_attempts ADD COLUMN child_run_id TEXT");
+      }
+      // Forward migration from schema 2: cache generations and resumable deletion records.
+      const cacheColumns = db.pragma("table_info(cache_entries)") as Array<{ name: string }>;
+      if (!cacheColumns.some((column) => column.name === "generation_id")) {
+        db.exec("ALTER TABLE cache_entries ADD COLUMN generation_id TEXT");
+      }
+      db.exec("UPDATE cache_entries SET generation_id = lower(hex(randomblob(16))) WHERE generation_id IS NULL");
+      // Completed retention records from earlier versions remain completed, never pending.
+      db.exec(`
+        INSERT OR IGNORE INTO artifact_deletions
+          (artifact_id, run_id, relative_path, sha256, size_bytes, state, created_at, updated_at)
+        SELECT artifact_id, run_id, relative_path, sha256, 0, 'completed', pruned_at, pruned_at
+        FROM pruned_artifacts;
+        INSERT OR IGNORE INTO cache_deletions
+          (cache_key, generation_id, state, created_at, updated_at)
+        SELECT cache_key, lower(hex(randomblob(16))), 'completed', pruned_at, pruned_at
+        FROM pruned_cache_entries;
       `);
       db.pragma(`user_version = ${SCHEMA_VERSION}`);
     })();
@@ -361,8 +494,26 @@ export class WorkflowStore {
 
   // --- plans and approvals ------------------------------------------------------------------
 
-  recordPlan(source: string, plan: WorkflowPlan): WorkflowPlanRecord {
-    const parsed = parseWorkflowDocument(source);
+  recordPlan(source: WorkflowSource, plan: WorkflowPlan): WorkflowPlanRecord {
+    const decoded = decodeWorkflowSource(source);
+    if (decoded.malformedUtf8 || decoded.text === undefined) {
+      throw missing(
+        "WORKFLOW_INVALID_UTF8",
+        "Cannot persist a workflow plan whose source is not valid UTF-8.",
+        "Save the workflow as UTF-8 and plan it again.",
+      );
+    }
+    const text = decoded.text;
+    const sha256 =
+      typeof source === "string" ? sha256Text(source) : createHash("sha256").update(source).digest("hex");
+    if (sha256 !== plan.workflowSha256) {
+      throw missing(
+        "WORKFLOW_PLAN_SOURCE_MISMATCH",
+        "The workflow source does not match the plan's byte hash.",
+        "Plan the exact workflow bytes that will be stored and approved.",
+      );
+    }
+    const parsed = parseWorkflowDocument(text);
     if (!parsed.valid || !parsed.workflow) {
       throw missing("WORKFLOW_INVALID", "Cannot persist an invalid workflow plan.", "Validate the workflow first.");
     }
@@ -376,7 +527,7 @@ export class WorkflowStore {
         plan.planId,
         plan.schemaVersion,
         plan.workflowSha256,
-        source,
+        text,
         JSON.stringify(plan),
         parsed.workflow.spec.execution.cache ? 1 : 0,
         this.now(),
@@ -412,7 +563,12 @@ export class WorkflowStore {
   }
 
   /** Atomically consumes an approval and claims one run. A second call returns the first run ID. */
-  claimRun(approvalId: string, runId: string, stepIds: readonly string[]): { runId: string; created: boolean } {
+  claimRun(
+    approvalId: string,
+    runId: string,
+    stepIds: readonly string[],
+    expectedPlanId?: string,
+  ): { runId: string; created: boolean } {
     const claim = this.db.transaction((id: string, claimedRunId: string, steps: readonly string[]) => {
       const approval = this.getApproval(id);
       if (!approval) {
@@ -420,6 +576,13 @@ export class WorkflowStore {
           "WORKFLOW_APPROVAL_NOT_FOUND",
           `Unknown approval "${id}".`,
           "Approve the plan first with `moldesk workflow approve`.",
+        );
+      }
+      if (expectedPlanId !== undefined && approval.planId !== expectedPlanId) {
+        throw missing(
+          "WORKFLOW_APPROVAL_PLAN_MISMATCH",
+          `Approval "${id}" belongs to plan "${approval.planId}", not "${expectedPlanId}".`,
+          "Approve the selected plan in a terminal and use the new approvalId.",
         );
       }
       if (approval.runId) return { runId: approval.runId, created: false };
@@ -458,13 +621,36 @@ export class WorkflowStore {
     return row ? toRun(row) : undefined;
   }
 
-  /** Claims execution only when no live owner is running this run. */
+  /**
+   * Claims execution only when no live owner is running this run. A stale owner, the interrupted
+   * transition and the new claim happen in one immediate transaction, so two processes racing to
+   * resume cannot both win.
+   */
   acquireRun(runId: string, owner: RunOwner): { acquired: boolean; run?: WorkflowRunRecord } {
     const claim = this.db.transaction((id: string, nextOwner: RunOwner) => {
-      const run = this.getRun(id);
+      let run = this.getRun(id);
       if (!run) return { acquired: false };
       if (run.status === "succeeded" || run.status === "cancelled") return { acquired: false, run };
-      if (run.status === "running" && this.isOwnerAlive(run)) return { acquired: false, run };
+      if (run.status === "running") {
+        if (this.isOwnerAlive(run)) return { acquired: false, run };
+        const interruptedAt = this.now();
+        this.db
+          .prepare(
+            `UPDATE runs SET status = 'interrupted', owner_id = NULL, owner_pid = NULL, owner_host = NULL,
+               updated_at = ? WHERE run_id = ? AND status = 'running'`,
+          )
+          .run(interruptedAt, id);
+        this.insertEvent(
+          id,
+          {
+            runStatus: "interrupted",
+            status: "interrupted",
+            message: "The previous executor is no longer running.",
+          },
+          interruptedAt,
+        );
+        run = this.getRun(id)!;
+      }
       const at = this.now();
       this.db
         .prepare(
@@ -657,6 +843,21 @@ export class WorkflowStore {
   }
 
   /**
+   * Links a child model run as soon as its record is durable. The update is owner-checked and
+   * happens before the provider starts, so status and Studio logs can show the child run early.
+   */
+  recordChildRun(attemptId: string, childRunId: string, ownerId: string): WorkflowAttemptRecord {
+    const record = this.db.transaction((id: string) => {
+      const existing = this.attemptById(id);
+      if (!existing) throw missing("WORKFLOW_RUN_STATE_DAMAGED", `Unknown step attempt "${id}".`, "Start a new run.");
+      this.assertOwner(existing.runId, ownerId);
+      this.db.prepare("UPDATE step_attempts SET child_run_id = ? WHERE attempt_id = ?").run(childRunId, id);
+      return this.attemptById(id)!;
+    });
+    return record.immediate(attemptId);
+  }
+
+  /**
    * Writes an attempt's terminal status, its event and (for succeeded/cached) its artifact rows in
    * one transaction, so an attempt that never reached this call has no visible artifacts. If a
    * cancellation was requested before the transaction, the attempt becomes `cancelled` and
@@ -695,7 +896,8 @@ export class WorkflowStore {
       this.db
         .prepare(
           `UPDATE step_attempts SET status = ?, error_code = ?, error_message = ?, output_json = ?,
-             cache_key = COALESCE(?, cache_key), finished_at = ? WHERE attempt_id = ?`,
+             cache_key = COALESCE(?, cache_key), child_run_id = COALESCE(?, child_run_id), finished_at = ?
+           WHERE attempt_id = ?`,
         )
         .run(
           nextStatus,
@@ -703,6 +905,7 @@ export class WorkflowStore {
           nextError?.message ?? null,
           nextOutputs ? JSON.stringify(nextOutputs) : null,
           options.cacheKey ?? null,
+          nextOutputs?.childRunId ?? null,
           at,
           id,
         );
@@ -809,28 +1012,282 @@ export class WorkflowStore {
   }
 
   getCache(cacheKey: string): WorkflowCacheRecord | undefined {
-    const row = this.db.prepare("SELECT * FROM cache_entries WHERE cache_key = ?").get(cacheKey) as Row | undefined;
-    if (!row) return undefined;
-    return {
-      cacheKey: row["cache_key"] as string,
-      files: JSON.parse(row["files_json"] as string) as WorkflowCacheFile[],
-      createdAt: row["created_at"] as string,
-    };
+    return toCache(
+      this.db.prepare("SELECT * FROM cache_entries WHERE cache_key = ?").get(cacheKey) as Row | undefined,
+    );
+  }
+
+  /**
+   * Publishes a cache entry and its files in one immediate transaction. A pending deletion for the
+   * same key is superseded, so an older prune selection cannot delete this generation.
+   */
+  publishCache(
+    cacheKey: string,
+    files: WorkflowCacheFile[],
+    writeFiles: (generationId: string) => void,
+  ): WorkflowCacheRecord {
+    const publish = this.db.transaction(() => {
+      const at = this.now();
+      const generationId = randomUUID();
+      writeFiles(generationId);
+      this.db
+        .prepare(
+          `INSERT INTO cache_entries (cache_key, files_json, created_at, generation_id) VALUES (?, ?, ?, ?)
+           ON CONFLICT(cache_key) DO UPDATE SET
+             files_json = excluded.files_json, created_at = excluded.created_at,
+             generation_id = excluded.generation_id`,
+        )
+        .run(cacheKey, JSON.stringify(files), at, generationId);
+      this.db
+        .prepare(
+          `UPDATE cache_deletions SET state = 'superseded', error_code = NULL, error_message = NULL,
+             updated_at = ? WHERE cache_key = ? AND state = 'pending'`,
+        )
+        .run(at, cacheKey);
+      return this.getCache(cacheKey)!;
+    });
+    return publish.immediate();
   }
 
   putCache(cacheKey: string, files: WorkflowCacheFile[]): void {
-    this.db
+    this.publishCache(cacheKey, files, () => undefined);
+  }
+
+  /** True only after a completed retention deletion; pending and superseded work is not "pruned". */
+  isArtifactPruned(artifactId: string): boolean {
+    const row = this.db
+      .prepare("SELECT state FROM artifact_deletions WHERE artifact_id = ?")
+      .get(artifactId) as { state: string } | undefined;
+    return row?.state === "completed";
+  }
+
+  /**
+   * Computes what retention would remove, including pending work from an earlier failure or
+   * interruption. CPU cache entries expire after 30 days and artifacts of succeeded/cancelled runs
+   * after 90 days. Runs, plans, approvals and events are never candidates, and active or resumable
+   * runs keep every artifact.
+   */
+  planPrune(now: string = this.now()): WorkflowPrunePlan {
+    const nowMs = Date.parse(now);
+    const cacheCutoff = new Date(nowMs - CPU_CACHE_RETENTION_DAYS * DAY_MS).toISOString();
+    const artifactCutoff = new Date(nowMs - TERMINAL_ARTIFACT_RETENTION_DAYS * DAY_MS).toISOString();
+    const artifactRows = this.db
       .prepare(
-        `INSERT INTO cache_entries (cache_key, files_json, created_at) VALUES (?, ?, ?)
-         ON CONFLICT(cache_key) DO UPDATE SET files_json = excluded.files_json, created_at = excluded.created_at`,
+        `SELECT a.artifact_id, a.run_id, a.step_id, a.relative_path, a.sha256, a.size_bytes,
+                r.finished_at, d.state AS deletion_state
+         FROM artifacts a JOIN runs r ON r.run_id = a.run_id
+         LEFT JOIN artifact_deletions d ON d.artifact_id = a.artifact_id
+         WHERE r.status IN ('succeeded', 'cancelled')
+           AND COALESCE(r.finished_at, r.updated_at) < ?
+           AND (d.state IS NULL OR d.state = 'pending')
+         ORDER BY a.rowid`,
       )
-      .run(cacheKey, JSON.stringify(files), this.now());
+      .all(artifactCutoff) as Row[];
+
+    const pendingCacheRows = this.db
+      .prepare(
+        `SELECT d.cache_key, COALESCE(c.created_at, d.created_at) AS created_at,
+                d.generation_id, d.state AS deletion_state
+         FROM cache_deletions d
+         LEFT JOIN cache_entries c ON c.cache_key = d.cache_key
+         WHERE d.state = 'pending'`,
+      )
+      .all() as Row[];
+    const expiredCacheRows = this.db
+      .prepare(
+        `SELECT c.cache_key, c.created_at, c.generation_id, d.state AS deletion_state
+         FROM cache_entries c
+         LEFT JOIN cache_deletions d ON d.cache_key = c.cache_key
+         WHERE c.created_at < ?
+           AND (d.state IS NULL OR d.state IN ('completed', 'superseded'))`,
+      )
+      .all(cacheCutoff) as Row[];
+
+    const cacheEntries = new Map<string, PrunableCacheEntry>();
+    for (const row of [...pendingCacheRows, ...expiredCacheRows]) {
+      const cacheKey = row["cache_key"] as string;
+      const entry: PrunableCacheEntry = {
+        cacheKey,
+        generationId: row["generation_id"] as string,
+        createdAt: row["created_at"] as string,
+        ...(row["deletion_state"] ? { deletionState: row["deletion_state"] as WorkflowDeletionState } : {}),
+      };
+      const existing = cacheEntries.get(cacheKey);
+      if (!existing || existing.deletionState !== "pending") cacheEntries.set(cacheKey, entry);
+    }
+
+    return {
+      applied: false,
+      cacheCutoff,
+      artifactCutoff,
+      cacheEntries: [...cacheEntries.values()].sort(
+        (left, right) => left.createdAt.localeCompare(right.createdAt) || left.cacheKey.localeCompare(right.cacheKey),
+      ),
+      artifacts: artifactRows.map((row) => ({
+        artifactId: row["artifact_id"] as string,
+        runId: row["run_id"] as string,
+        stepId: row["step_id"] as string,
+        relativePath: row["relative_path"] as string,
+        sha256: row["sha256"] as string,
+        sizeBytes: row["size_bytes"] as number,
+        finishedAt: (row["finished_at"] as string | null) ?? null,
+        ...(row["deletion_state"] ? { deletionState: row["deletion_state"] as WorkflowDeletionState } : {}),
+      })),
+      outcomes: [],
+      errors: [],
+      removedArtifacts: 0,
+      removedCacheEntries: 0,
+    };
+  }
+
+  /** Persists every selected deletion as pending before the caller touches the filesystem. */
+  beginPrune(plan: WorkflowPrunePlan, now: string = this.now()): void {
+    const begin = this.db.transaction((next: WorkflowPrunePlan) => {
+      const pendingArtifact = this.db.prepare(
+        `INSERT INTO artifact_deletions
+           (artifact_id, run_id, relative_path, sha256, size_bytes, state, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+         ON CONFLICT(artifact_id) DO NOTHING`,
+      );
+      for (const artifact of next.artifacts) {
+        pendingArtifact.run(
+          artifact.artifactId,
+          artifact.runId,
+          artifact.relativePath,
+          artifact.sha256,
+          artifact.sizeBytes,
+          now,
+          now,
+        );
+      }
+      const pendingCache = this.db.prepare(
+        `INSERT INTO cache_deletions
+           (cache_key, generation_id, state, created_at, updated_at)
+         VALUES (?, ?, 'pending', ?, ?)
+         ON CONFLICT(cache_key) DO UPDATE SET
+           generation_id = excluded.generation_id, state = 'pending', error_code = NULL,
+           error_message = NULL, updated_at = excluded.updated_at
+         WHERE cache_deletions.generation_id != excluded.generation_id
+            OR cache_deletions.state != 'pending'`,
+      );
+      for (const entry of next.cacheEntries) {
+        pendingCache.run(entry.cacheKey, entry.generationId, now, now);
+      }
+    });
+    begin.immediate(plan);
+  }
+
+  /** Applies one pending artifact deletion under a write transaction; errors leave the work pending. */
+  applyArtifactDeletion(
+    artifactId: string,
+    remove: (artifact: PrunableArtifact) => void,
+    now: string = this.now(),
+  ): WorkflowPruneOutcome {
+    const apply = this.db.transaction(() => {
+      const row = this.db
+        .prepare("SELECT * FROM artifact_deletions WHERE artifact_id = ?")
+        .get(artifactId) as Row | undefined;
+      if (!row) return { kind: "artifact" as const, id: artifactId, state: "skipped" as const };
+      if (row["state"] !== "pending") {
+        return { kind: "artifact" as const, id: artifactId, state: row["state"] as WorkflowDeletionState };
+      }
+      const artifact: PrunableArtifact = {
+        artifactId,
+        runId: row["run_id"] as string,
+        stepId: "",
+        relativePath: row["relative_path"] as string,
+        sha256: row["sha256"] as string,
+        sizeBytes: row["size_bytes"] as number,
+        finishedAt: null,
+      };
+      try {
+        remove(artifact);
+      } catch (error) {
+        const info = deletionErrorInfo(error);
+        this.db
+          .prepare(
+            `UPDATE artifact_deletions SET state = 'pending', error_code = ?, error_message = ?,
+               updated_at = ? WHERE artifact_id = ?`,
+          )
+          .run(info.code, info.message, now, artifactId);
+        return { kind: "artifact" as const, id: artifactId, state: "pending" as const, error: info };
+      }
+      this.db
+        .prepare(
+          `UPDATE artifact_deletions SET state = 'completed', error_code = NULL, error_message = NULL,
+             updated_at = ? WHERE artifact_id = ?`,
+        )
+        .run(now, artifactId);
+      return { kind: "artifact" as const, id: artifactId, state: "completed" as const };
+    });
+    return apply.immediate();
+  }
+
+  /**
+   * Applies one pending cache deletion while holding the write transaction through filesystem
+   * removal and finalization. A refreshed generation or ineligible entry becomes `superseded`.
+   */
+  applyCacheDeletion(
+    cacheKey: string,
+    cacheCutoff: string,
+    removeFiles: (entry: WorkflowCacheRecord | undefined, generationId: string) => void,
+    now: string = this.now(),
+  ): WorkflowPruneOutcome {
+    const apply = this.db.transaction(() => {
+      const deletion = this.db
+        .prepare("SELECT * FROM cache_deletions WHERE cache_key = ?")
+        .get(cacheKey) as Row | undefined;
+      if (!deletion) return { kind: "cache" as const, id: cacheKey, state: "skipped" as const };
+      if (deletion["state"] !== "pending") {
+        return { kind: "cache" as const, id: cacheKey, state: deletion["state"] as WorkflowDeletionState };
+      }
+      const generationId = deletion["generation_id"] as string;
+      const record = toCache(
+        this.db.prepare("SELECT * FROM cache_entries WHERE cache_key = ?").get(cacheKey) as Row | undefined,
+      );
+      const supersede = (): WorkflowPruneOutcome => {
+        this.db
+          .prepare(
+            `UPDATE cache_deletions SET state = 'superseded', error_code = NULL, error_message = NULL,
+               updated_at = ? WHERE cache_key = ?`,
+          )
+          .run(now, cacheKey);
+        return { kind: "cache" as const, id: cacheKey, state: "superseded" as const };
+      };
+      if (record && record.generationId !== generationId) return supersede();
+      if (record && record.createdAt >= cacheCutoff) return supersede();
+      try {
+        removeFiles(record, generationId);
+      } catch (error) {
+        const info = deletionErrorInfo(error);
+        this.db
+          .prepare(
+            `UPDATE cache_deletions SET state = 'pending', error_code = ?, error_message = ?,
+               updated_at = ? WHERE cache_key = ?`,
+          )
+          .run(info.code, info.message, now, cacheKey);
+        return { kind: "cache" as const, id: cacheKey, state: "pending" as const, error: info };
+      }
+      if (record) {
+        this.db
+          .prepare("DELETE FROM cache_entries WHERE cache_key = ? AND generation_id = ?")
+          .run(cacheKey, generationId);
+      }
+      this.db
+        .prepare(
+          `UPDATE cache_deletions SET state = 'completed', error_code = NULL, error_message = NULL,
+             updated_at = ? WHERE cache_key = ?`,
+        )
+        .run(now, cacheKey);
+      return { kind: "cache" as const, id: cacheKey, state: "completed" as const };
+    });
+    return apply.immediate();
   }
 }
 
 /** Persists a validated plan so its ID can be approved and executed later. */
 export function storeWorkflowPlan(
-  source: string,
+  source: WorkflowSource,
   plan: WorkflowPlan,
   options: { paths?: MoldeskPaths } = {},
 ): WorkflowPlanRecord {

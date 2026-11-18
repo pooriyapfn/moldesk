@@ -241,12 +241,16 @@ export type {
   WorkflowApprovalSummary,
 } from "./workflows/approval.js";
 export {
+  CPU_CACHE_RETENTION_DAYS,
+  TERMINAL_ARTIFACT_RETENTION_DAYS,
   WorkflowStore,
   getWorkflowPlan,
   storeWorkflowPlan,
 } from "./workflows/store.js";
 export type {
   NewWorkflowArtifact,
+  PrunableArtifact,
+  PrunableCacheEntry,
   RunOwner,
   WorkflowApprovalRecord,
   WorkflowArtifactRecord,
@@ -254,9 +258,13 @@ export type {
   WorkflowAttemptRecord,
   WorkflowCacheFile,
   WorkflowCacheRecord,
+  WorkflowDeletionState,
   WorkflowErrorInfo,
   WorkflowEventRecord,
   WorkflowPlanRecord,
+  WorkflowPruneError,
+  WorkflowPruneOutcome,
+  WorkflowPrunePlan,
   WorkflowRunRecord,
   WorkflowRunStatus,
   WorkflowStepOutput,
@@ -267,6 +275,7 @@ export {
   executeWorkflowRun,
   getWorkflowArtifacts,
   getWorkflowStatus,
+  pruneWorkflowData,
   resumeWorkflowRun,
   startWorkflowResume,
   startWorkflowRun,
@@ -274,6 +283,7 @@ export {
   workflowRunDirectory,
 } from "./workflows/execute.js";
 export type {
+  PruneWorkflowsOptions,
   StartedWorkflowResume,
   StartedWorkflowRun,
   SubmittedWorkflowRun,

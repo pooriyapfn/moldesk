@@ -374,11 +374,23 @@ describe("planning", () => {
     expect(fs.existsSync(paths.models)).toBe(false);
   });
 
-  it("hashes raw workflow bytes exactly, including non-UTF-8 bytes", () => {
-    const bytes = Buffer.concat([fs.readFileSync(path.join(EXAMPLES, "structure-analysis.yaml")), Buffer.from([0x0a, 0x23, 0x20, 0xff, 0x0a])]);
+  it("hashes accepted raw bytes exactly and rejects malformed UTF-8 before planning", () => {
+    const suffix = Buffer.from("\n# café ☃\n", "utf8");
+    const bytes = Buffer.concat([fs.readFileSync(path.join(EXAMPLES, "structure-analysis.yaml")), suffix]);
     const result = planWorkflow(bytes, { inputs: { structure: FIXTURE }, paths: testPaths() });
     expect(result.diagnostics).toEqual([]);
     expect(result.plan!.workflowSha256).toBe(createHash("sha256").update(bytes).digest("hex"));
+
+    const malformed = Buffer.concat([bytes, Buffer.from([0xff, 0x0a])]);
+    const rejected = planWorkflow(malformed, { inputs: { structure: FIXTURE }, paths: testPaths() });
+    expect(rejected.valid).toBe(false);
+    expect(rejected.plan).toBeUndefined();
+    expect(rejected.diagnostics).toContainEqual(
+      expect.objectContaining({ code: "WORKFLOW_INVALID_UTF8", path: "source" }),
+    );
+    expect(validateWorkflow(malformed).diagnostics).toContainEqual(
+      expect.objectContaining({ code: "WORKFLOW_INVALID_UTF8" }),
+    );
   });
 
   it("never launches a process or writes run records while validating and planning", () => {

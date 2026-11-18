@@ -140,8 +140,19 @@ function report(
   diagnostics.push({ code, message, path: fieldPath });
 }
 
-function sourceText(source: WorkflowSource): string {
-  return typeof source === "string" ? source : Buffer.from(source).toString("utf8");
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/**
+ * Decodes workflow bytes strictly. `undefined` reports malformed UTF-8 so callers can reject the
+ * source before a plan ID is derived or any file is staged.
+ */
+export function decodeWorkflowSource(source: WorkflowSource): { text?: string; malformedUtf8: boolean } {
+  if (typeof source === "string") return { text: source, malformedUtf8: false };
+  try {
+    return { text: UTF8_DECODER.decode(source), malformedUtf8: false };
+  } catch {
+    return { malformedUtf8: true };
+  }
 }
 
 function sourceSha256(source: WorkflowSource): string {
@@ -171,7 +182,22 @@ function operationVersion(uses: string): number {
  * workflow bytes: no file or installation access, and no runner calls.
  */
 export function validateWorkflow(source: WorkflowSource): WorkflowCompileResult {
-  const parsed = parseWorkflowDocument(sourceText(source));
+  const decoded = decodeWorkflowSource(source);
+  if (decoded.malformedUtf8 || decoded.text === undefined) {
+    return {
+      valid: false,
+      diagnostics: [
+        {
+          code: "WORKFLOW_INVALID_UTF8",
+          message: "The workflow source is not valid UTF-8.",
+          path: "source",
+        },
+      ],
+      steps: [],
+      edges: [],
+    };
+  }
+  const parsed = parseWorkflowDocument(decoded.text);
   if (!parsed.valid || !parsed.workflow) {
     return { valid: false, diagnostics: parsed.diagnostics, steps: [], edges: [] };
   }

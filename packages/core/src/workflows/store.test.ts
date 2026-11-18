@@ -1,10 +1,16 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { getMoldeskPaths } from "@moldesk/runtime";
+import { MoldeskError } from "../errors.js";
 import { planWorkflow } from "./compiler.js";
 import { WorkflowStore } from "./store.js";
+
+const require = createRequire(import.meta.url);
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../../../..");
 const EXAMPLES = path.join(REPO_ROOT, "examples/workflows");
@@ -76,6 +82,133 @@ describe("WorkflowStore", () => {
       expect(reopened.getApproval(approvalId)?.runId).toBe("2026-01-01T00-00-00-000Z-run");
     } finally {
       reopened.close();
+    }
+  });
+
+  it("stores the exact accepted workflow bytes for later approval and execution", () => {
+    const paths = tempPaths();
+    const suffix = Buffer.from("\n# café ☃\n", "utf8");
+    const source = Buffer.concat([fs.readFileSync(path.join(EXAMPLES, "structure-analysis.yaml")), suffix]);
+    const planned = planWorkflow(source, { inputs: { structure: FIXTURE }, paths });
+    expect(planned.valid, JSON.stringify(planned.diagnostics)).toBe(true);
+    const store = WorkflowStore.open(paths);
+    try {
+      const stored = store.recordPlan(source, planned.plan!);
+      expect(Buffer.from(stored.source, "utf8").equals(source)).toBe(true);
+      expect(stored.workflowSha256).toBe(planned.plan!.workflowSha256);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("refuses an approval claimed for a different expected plan", () => {
+    const paths = tempPaths();
+    const { source, plan } = examplePlan(paths);
+    const store = WorkflowStore.open(paths);
+    try {
+      store.recordPlan(source, plan);
+      const approval = store.createApproval(plan.planId);
+      expect(() => store.claimRun(approval.approvalId, "run-wrong-plan", ["import", "analyze"], "f".repeat(64))).toThrow(
+        expect.objectContaining({ code: "WORKFLOW_APPROVAL_PLAN_MISMATCH" }),
+      );
+      expect(store.getApproval(approval.approvalId)).toMatchObject({ runId: null, consumedAt: null });
+      expect(store.getRun("run-wrong-plan")).toBeUndefined();
+    } finally {
+      store.close();
+    }
+  });
+
+  it("forward-migrates a schema-1 database by adding the child run column", () => {
+    const paths = tempPaths();
+    fs.mkdirSync(paths.state, { recursive: true });
+    const file = path.join(paths.state, "workflows.sqlite");
+    const Database = require("better-sqlite3") as typeof import("better-sqlite3");
+    const old = new Database(file);
+    old.exec(`
+      CREATE TABLE step_attempts (
+        attempt_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        step_id TEXT NOT NULL,
+        attempt_number INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        owner_id TEXT,
+        cache_key TEXT,
+        error_code TEXT,
+        error_message TEXT,
+        output_json TEXT,
+        started_at TEXT,
+        finished_at TEXT,
+        UNIQUE(run_id, step_id, attempt_number)
+      );
+      PRAGMA user_version = 1;
+    `);
+    old.close();
+
+    WorkflowStore.openFile(file).close();
+    const check = new Database(file);
+    try {
+      const columns = check.pragma("table_info(step_attempts)") as Array<{ name: string }>;
+      expect(columns.map((column) => column.name)).toContain("child_run_id");
+      expect(check.pragma("user_version", { simple: true })).toBe(3);
+    } finally {
+      check.close();
+    }
+  });
+
+  it("forward-migrates a schema-2 database and preserves completed retention and cache reads", () => {
+    const paths = tempPaths();
+    fs.mkdirSync(paths.state, { recursive: true });
+    const file = path.join(paths.state, "workflows.sqlite");
+    const Database = require("better-sqlite3") as typeof import("better-sqlite3");
+    const old = new Database(file);
+    old.exec(`
+      CREATE TABLE cache_entries (
+        cache_key TEXT PRIMARY KEY,
+        files_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      INSERT INTO cache_entries VALUES ('legacy-cache', '[]', '2025-01-01T00:00:00.000Z');
+      CREATE TABLE pruned_artifacts (
+        artifact_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        relative_path TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        pruned_at TEXT NOT NULL
+      );
+      INSERT INTO pruned_artifacts VALUES ('legacy-artifact', 'legacy-run', 'steps/a/file.pdb', '${"c".repeat(64)}', '2025-01-01T00:00:00.000Z');
+      CREATE TABLE pruned_cache_entries (cache_key TEXT PRIMARY KEY, pruned_at TEXT NOT NULL);
+      INSERT INTO pruned_cache_entries VALUES ('legacy-pruned-cache', '2025-01-01T00:00:00.000Z');
+      PRAGMA user_version = 2;
+    `);
+    old.close();
+
+    const store = WorkflowStore.openFile(file);
+    try {
+      expect(store.isArtifactPruned("legacy-artifact")).toBe(true);
+      const legacyCache = store.getCache("legacy-cache");
+      expect(legacyCache?.cacheKey).toBe("legacy-cache");
+      expect(legacyCache?.generationId).toMatch(/^[a-f0-9]{32}$/);
+    } finally {
+      store.close();
+    }
+    const check = new Database(file);
+    try {
+      expect(check.pragma("user_version", { simple: true })).toBe(3);
+      expect(
+        (check.prepare("SELECT state FROM artifact_deletions WHERE artifact_id = 'legacy-artifact'").get() as { state: string })
+          .state,
+      ).toBe("completed");
+      expect(
+        (check.prepare("SELECT state FROM cache_deletions WHERE cache_key = 'legacy-pruned-cache'").get() as { state: string })
+          .state,
+      ).toBe("completed");
+      expect(
+        (check.prepare("SELECT generation_id FROM cache_entries WHERE cache_key = 'legacy-cache'").get() as {
+          generation_id: string;
+        }).generation_id,
+      ).toMatch(/^[a-f0-9]{32}$/);
+    } finally {
+      check.close();
     }
   });
 
@@ -165,6 +298,45 @@ describe("WorkflowStore", () => {
       }
     });
 
+    it("transitions a stale owner to interrupted and claims in one transaction", () => {
+      const { store, runId } = queuedRun(tempPaths());
+      try {
+        const dead = { id: "dead", pid: 2147483646, host: os.hostname() };
+        expect(store.acquireRun(runId, dead).acquired).toBe(true);
+        expect(store.isOwnerAlive(store.getRun(runId)!)).toBe(false);
+
+        expect(store.acquireRun(runId, live()).acquired).toBe(true);
+        expect(store.getRun(runId)).toMatchObject({ status: "running", ownerId: "owner-a" });
+        const statuses = store.listEvents(runId).map((event) => event.status);
+        expect(statuses.filter((status) => status === "interrupted")).toHaveLength(1);
+        expect(statuses.at(-1)).toBe("running");
+      } finally {
+        store.close();
+      }
+    });
+
+    it("records a child run ID early with an owner check and reads older attempts without one", () => {
+      const { store, runId } = queuedRun(tempPaths());
+      try {
+        const owner = live();
+        store.acquireRun(runId, owner);
+        const attempt = store.beginAttempt(store.latestAttempt(runId, "import")!.attemptId, owner);
+        expect(attempt.childRunId).toBeNull();
+
+        expect(() => store.recordChildRun(attempt.attemptId, "child-early", "stranger")).toThrow(/no longer owns/);
+        expect(store.recordChildRun(attempt.attemptId, "child-early", owner.id).childRunId).toBe("child-early");
+
+        store.finishAttempt(attempt.attemptId, "succeeded", { outputs: { outputs: {} }, ownerId: owner.id });
+        expect(store.latestAttempt(runId, "import")).toMatchObject({ childRunId: "child-early", status: "succeeded" });
+
+        const plain = store.beginAttempt(store.latestAttempt(runId, "analyze")!.attemptId, owner);
+        store.finishAttempt(plain.attemptId, "succeeded", { outputs: { outputs: {} }, ownerId: owner.id });
+        expect(store.latestAttempt(runId, "analyze")?.childRunId).toBeNull();
+      } finally {
+        store.close();
+      }
+    });
+
     it("rejects executor writes from an owner that no longer holds the run", () => {
       const { store, runId } = queuedRun(tempPaths());
       try {
@@ -222,6 +394,344 @@ describe("WorkflowStore", () => {
         });
         expect(finished).toMatchObject({ status: "cancelled", outputs: null, error: { code: "WORKFLOW_RUN_CANCELLED" } });
         expect(store.listArtifacts(runId)).toEqual([]);
+      } finally {
+        store.close();
+      }
+    });
+  });
+
+  describe("retention", () => {
+    const OLD = "2026-01-01T00:00:00.000Z";
+    const LATER = "2026-06-01T00:00:00.000Z";
+    const owner = { id: "retention-owner", pid: process.pid, host: os.hostname() };
+    const artifactFor = (runId: string) => ({
+      id: `${runId}:import:structure`,
+      runId,
+      stepId: "import",
+      producerStepId: "import",
+      type: "protein_structure" as const,
+      format: "pdb",
+      relativePath: "steps/import/attempt-1/structure.pdb",
+      sha256: "b".repeat(64),
+      sizeBytes: 10,
+    });
+
+    function seedOldData(paths: ReturnType<typeof tempPaths>) {
+      const { source, plan } = examplePlan(paths);
+      const store = WorkflowStore.open(paths, { now: () => OLD });
+      store.recordPlan(source, plan);
+      const approval = store.createApproval(plan.planId);
+      const { runId } = store.claimRun(approval.approvalId, "old-run", ["import", "analyze"]);
+      store.acquireRun(runId, owner);
+      const attempt = store.beginAttempt(store.latestAttempt(runId, "import")!.attemptId, owner);
+      const artifact = artifactFor(runId);
+      store.finishAttempt(attempt.attemptId, "succeeded", {
+        outputs: { outputs: {} },
+        artifacts: [artifact],
+        ownerId: owner.id,
+      });
+      store.finishRun(runId, "succeeded", undefined, owner.id);
+      store.putCache("old-cache", []);
+      store.close();
+      return { approvalId: approval.approvalId, runId, artifact };
+    }
+
+    it("reports and applies CPU cache and terminal artifact retention while preserving history", () => {
+      const paths = tempPaths();
+      const seeded = seedOldData(paths);
+      const later = WorkflowStore.open(paths, { now: () => LATER });
+      try {
+        later.putCache("new-cache", []);
+        const planned = later.planPrune(LATER);
+        expect(planned.applied).toBe(false);
+        expect(planned.outcomes).toEqual([]);
+        expect(planned.errors).toEqual([]);
+        expect(planned.cacheEntries.map((entry) => entry.cacheKey)).toEqual(["old-cache"]);
+        expect(planned.artifacts.map((entry) => entry.artifactId)).toEqual([seeded.artifact.id]);
+        expect(later.getCache("old-cache")).toBeDefined();
+
+        later.beginPrune(planned, LATER);
+        expect(later.applyArtifactDeletion(seeded.artifact.id, () => undefined, LATER).state).toBe("completed");
+        expect(
+          later.applyCacheDeletion("old-cache", planned.cacheCutoff, () => undefined, LATER).state,
+        ).toBe("completed");
+        expect(later.isArtifactPruned(seeded.artifact.id)).toBe(true);
+        expect(later.getCache("old-cache")).toBeUndefined();
+        expect(later.getCache("new-cache")).toBeDefined();
+        expect(later.listArtifacts(seeded.runId)).toHaveLength(1);
+        expect(later.getRun(seeded.runId)?.status).toBe("succeeded");
+        expect(later.getApproval(seeded.approvalId)?.consumedAt).toBe(OLD);
+        expect(later.planPrune(LATER).artifacts).toEqual([]);
+        later.putCache("old-cache", []);
+        expect(later.getCache("old-cache")).toBeDefined();
+      } finally {
+        later.close();
+      }
+    });
+
+    it("leaves files and deletion states intact on a dry run", () => {
+      const paths = tempPaths();
+      const seeded = seedOldData(paths);
+      const later = WorkflowStore.open(paths, { now: () => LATER });
+      try {
+        const first = later.planPrune(LATER);
+        expect(first.artifacts).toHaveLength(1);
+        expect(first.cacheEntries).toHaveLength(1);
+        const second = later.planPrune(LATER);
+        expect(second.artifacts).toEqual(first.artifacts);
+        expect(second.cacheEntries).toEqual(first.cacheEntries);
+        expect(later.isArtifactPruned(seeded.artifact.id)).toBe(false);
+        expect(later.getCache("old-cache")).toBeDefined();
+      } finally {
+        later.close();
+      }
+    });
+
+    it("keeps pending work after an error and finishes it on the next apply", () => {
+      const paths = tempPaths();
+      const seeded = seedOldData(paths);
+      const later = WorkflowStore.open(paths, { now: () => LATER });
+      try {
+        const planned = later.planPrune(LATER);
+        later.beginPrune(planned, LATER);
+        const failure = new MoldeskError({
+          code: "EACCES",
+          message: "permission denied",
+          remediation: "fix permissions",
+        });
+        expect(later.applyArtifactDeletion(seeded.artifact.id, () => { throw failure; }, LATER)).toMatchObject({
+          state: "pending",
+          error: { code: "EACCES" },
+        });
+        expect(later.applyCacheDeletion("old-cache", planned.cacheCutoff, () => { throw failure; }, LATER)).toMatchObject({
+          state: "pending",
+          error: { code: "EACCES" },
+        });
+        expect(later.isArtifactPruned(seeded.artifact.id)).toBe(false);
+        expect(later.getCache("old-cache")).toBeDefined();
+        expect(later.planPrune(LATER).artifacts[0]?.deletionState).toBe("pending");
+      } finally {
+        later.close();
+      }
+
+      const retried = WorkflowStore.open(paths, { now: () => LATER });
+      try {
+        const planned = retried.planPrune(LATER);
+        expect(planned.artifacts).toHaveLength(1);
+        expect(planned.cacheEntries).toHaveLength(1);
+        retried.beginPrune(planned, LATER);
+        expect(retried.applyArtifactDeletion(seeded.artifact.id, () => undefined, LATER).state).toBe("completed");
+        expect(retried.applyCacheDeletion("old-cache", planned.cacheCutoff, () => undefined, LATER).state).toBe(
+          "completed",
+        );
+        expect(retried.isArtifactPruned(seeded.artifact.id)).toBe(true);
+        expect(retried.getCache("old-cache")).toBeUndefined();
+      } finally {
+        retried.close();
+      }
+    });
+
+    it("retries a pending deletion after interruption and recovers from an already absent target", () => {
+      const paths = tempPaths();
+      const seeded = seedOldData(paths);
+      const store = WorkflowStore.open(paths, { now: () => LATER });
+      try {
+        const planned = store.planPrune(LATER);
+        store.beginPrune(planned, LATER);
+      } finally {
+        store.close();
+      }
+      const reopened = WorkflowStore.open(paths, { now: () => LATER });
+      try {
+        const planned = reopened.planPrune(LATER);
+        expect(planned.artifacts[0]?.deletionState).toBe("pending");
+        reopened.beginPrune(planned, LATER);
+        // The interruption happened after filesystem removal but before completion.
+        expect(reopened.applyArtifactDeletion(seeded.artifact.id, () => undefined, LATER).state).toBe("completed");
+        expect(
+          reopened.applyCacheDeletion("old-cache", planned.cacheCutoff, () => undefined, LATER).state,
+        ).toBe("completed");
+        expect(reopened.isArtifactPruned(seeded.artifact.id)).toBe(true);
+      } finally {
+        reopened.close();
+      }
+    });
+
+    it("supersedes an old cache selection when another connection publishes a new generation", () => {
+      const paths = tempPaths();
+      seedOldData(paths);
+      const pruner = WorkflowStore.open(paths, { now: () => LATER });
+      const publisher = WorkflowStore.open(paths, { now: () => LATER });
+      try {
+        const planned = pruner.planPrune(LATER);
+        pruner.beginPrune(planned, LATER);
+        const oldEntry = pruner.getCache("old-cache")!;
+        const published = publisher.publishCache("old-cache", oldEntry.files, () => undefined);
+        expect(published.generationId).not.toBe(oldEntry.generationId);
+
+        let called = false;
+        const outcome = pruner.applyCacheDeletion(
+          "old-cache",
+          planned.cacheCutoff,
+          () => {
+            called = true;
+          },
+          LATER,
+        );
+        expect(outcome.state).toBe("superseded");
+        expect(called).toBe(false);
+        expect(pruner.getCache("old-cache")?.generationId).toBe(published.generationId);
+      } finally {
+        publisher.close();
+        pruner.close();
+      }
+    });
+
+    it("supersedes a pending old generation after an interrupted apply", () => {
+      const paths = tempPaths();
+      seedOldData(paths);
+      const first = WorkflowStore.open(paths, { now: () => LATER });
+      const planned = first.planPrune(LATER);
+      first.beginPrune(planned, LATER);
+      first.close();
+
+      const pruner = WorkflowStore.open(paths, { now: () => LATER });
+      const publisher = WorkflowStore.open(paths, { now: () => LATER });
+      try {
+        const pending = pruner.getCache("old-cache")!;
+        const published = publisher.publishCache("old-cache", pending.files, () => undefined);
+        const retryPlan = pruner.planPrune(LATER);
+        const outcome = pruner.applyCacheDeletion(
+          "old-cache",
+          retryPlan.cacheCutoff,
+          () => {
+            throw new Error("must not delete a refreshed generation");
+          },
+          LATER,
+        );
+        expect(outcome.state).toBe("superseded");
+        expect(pruner.getCache("old-cache")?.generationId).toBe(published.generationId);
+      } finally {
+        publisher.close();
+        pruner.close();
+      }
+    });
+
+    it("coordinates a two-process publication race with pruning deterministically", async () => {
+      const paths = tempPaths();
+      seedOldData(paths);
+      const parent = WorkflowStore.open(paths, { now: () => LATER });
+      const planned = parent.planPrune(LATER);
+      const selected = planned.cacheEntries[0]!;
+      parent.close();
+
+      const barrier = fs.mkdtempSync(path.join(os.tmpdir(), "moldesk-cache-race-"));
+      temporaries.push(barrier);
+      const ready = path.join(barrier, "publisher-ready");
+      const started = path.join(barrier, "pruner-started");
+      const release = path.join(barrier, "release");
+      const moduleUrl = pathToFileURL(path.resolve(import.meta.dirname, "store.ts")).href;
+      const publisherScript = path.join(barrier, "publisher.mjs");
+      const prunerScript = path.join(barrier, "pruner.mjs");
+      fs.writeFileSync(
+        publisherScript,
+        `import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import { WorkflowStore } from ${JSON.stringify(moduleUrl)};
+const [pathsJson, later, key] = process.argv.slice(2);
+const store = WorkflowStore.open(JSON.parse(pathsJson), { now: () => later });
+const entry = store.getCache(key);
+const published = store.publishCache(key, entry ? entry.files : [], () => {
+  fs.writeFileSync(process.env.BARRIER_READY, "1");
+  execFileSync("sh", ["-c", 'while [ ! -f "$BARRIER_RELEASE" ]; do sleep 0.02; done']);
+});
+console.log(JSON.stringify({ generationId: published.generationId }));
+`,
+      );
+      fs.writeFileSync(
+        prunerScript,
+        `import fs from "node:fs";
+import { WorkflowStore } from ${JSON.stringify(moduleUrl)};
+const [pathsJson, later, key] = process.argv.slice(2);
+const store = WorkflowStore.open(JSON.parse(pathsJson), { now: () => later });
+fs.writeFileSync(process.env.BARRIER_STARTED, "1");
+const plan = store.planPrune(later);
+store.beginPrune(plan, later);
+let called = false;
+const outcome = store.applyCacheDeletion(key, plan.cacheCutoff, () => { called = true; }, later);
+console.log(JSON.stringify({ outcome, called, generationId: store.getCache(key)?.generationId ?? null }));
+`,
+      );
+
+      const waitFor = async (file: string): Promise<void> => {
+        const deadline = Date.now() + 15000;
+        while (!fs.existsSync(file)) {
+          if (Date.now() > deadline) throw new Error(`timed out waiting for ${file}`);
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+      };
+      const run = (script: string, env: NodeJS.ProcessEnv) =>
+        new Promise<{ code: number | null; out: string }>((resolve, reject) => {
+          const child = spawn(process.execPath, ["--import", "tsx", script, JSON.stringify(paths), LATER, selected.cacheKey], {
+            cwd: REPO_ROOT,
+            env: { ...process.env, ...env },
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          let out = "";
+          child.stdout.on("data", (chunk) => (out += String(chunk)));
+          child.stderr.on("data", () => undefined);
+          child.on("error", reject);
+          child.on("close", (code) => resolve({ code, out }));
+        });
+
+      const publisher = run(publisherScript, { BARRIER_READY: ready, BARRIER_RELEASE: release });
+      await waitFor(ready);
+      const pruner = run(prunerScript, { BARRIER_STARTED: started });
+      await waitFor(started);
+      fs.writeFileSync(release, "1");
+      const [published, pruned] = await Promise.all([publisher, pruner]);
+      expect(published.code).toBe(0);
+      expect(pruned.code).toBe(0);
+      const publishedResult = JSON.parse(published.out.trim().split("\n").at(-1)!) as { generationId: string };
+      const prunedResult = JSON.parse(pruned.out.trim().split("\n").at(-1)!) as {
+        outcome: { state: string };
+        called: boolean;
+        generationId: string | null;
+      };
+      expect(prunedResult.outcome.state).toBe("superseded");
+      expect(prunedResult.called).toBe(false);
+      expect(prunedResult.generationId).toBe(publishedResult.generationId);
+
+      const check = WorkflowStore.open(paths, { now: () => LATER });
+      try {
+        expect(check.getCache(selected.cacheKey)?.generationId).toBe(publishedResult.generationId);
+      } finally {
+        check.close();
+      }
+    }, 30000);
+
+    it("keeps artifacts of active, failed, and interrupted runs", () => {
+      const paths = tempPaths();
+      const { source, plan } = examplePlan(paths);
+      const store = WorkflowStore.open(paths, { now: () => OLD });
+      try {
+        store.recordPlan(source, plan);
+        for (const [runId, finish] of [
+          ["active-run", false],
+          ["failed-run", true],
+        ] as const) {
+          const approval = store.createApproval(plan.planId);
+          const claimed = store.claimRun(approval.approvalId, runId, ["import", "analyze"]);
+          store.acquireRun(claimed.runId, owner);
+          const attempt = store.beginAttempt(store.latestAttempt(claimed.runId, "import")!.attemptId, owner);
+          store.finishAttempt(attempt.attemptId, "succeeded", {
+            outputs: { outputs: {} },
+            artifacts: [artifactFor(claimed.runId)],
+            ownerId: owner.id,
+          });
+          if (finish) store.finishRun(claimed.runId, "failed", { code: "WORKFLOW_STEP_FAILED", message: "boom" }, owner.id);
+        }
+        expect(store.planPrune(LATER).artifacts).toEqual([]);
       } finally {
         store.close();
       }

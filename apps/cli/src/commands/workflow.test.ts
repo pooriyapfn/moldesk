@@ -14,6 +14,7 @@ const state = vi.hoisted(() => ({
   executeWorkflowRun: vi.fn(),
   resumeWorkflowRun: vi.fn(),
   getWorkflowStatus: vi.fn(),
+  pruneWorkflowData: vi.fn(),
 }));
 
 vi.mock("@moldesk/core", async (importOriginal) => {
@@ -28,6 +29,7 @@ vi.mock("@moldesk/core", async (importOriginal) => {
     executeWorkflowRun: state.executeWorkflowRun,
     resumeWorkflowRun: state.resumeWorkflowRun,
     getWorkflowStatus: state.getWorkflowStatus,
+    pruneWorkflowData: state.pruneWorkflowData,
   };
 });
 
@@ -51,6 +53,7 @@ beforeEach(() => {
   state.executeWorkflowRun.mockReset();
   state.resumeWorkflowRun.mockReset();
   state.getWorkflowStatus.mockReset();
+  state.pruneWorkflowData.mockReset();
   temporary = fs.mkdtempSync(path.join(os.tmpdir(), "moldesk-workflow-cli-"));
   owned.push(temporary);
   workflowFile = path.join(temporary, "workflow.yaml");
@@ -150,7 +153,7 @@ describe("moldesk workflow plan", () => {
       inputs: { structure: "/tmp/1CRN.pdb" },
       cwd: process.cwd(),
     });
-    expect(state.storeWorkflowPlan).toHaveBeenCalledWith(expect.any(String), plan);
+    expect(state.storeWorkflowPlan).toHaveBeenCalledWith(expect.any(Buffer), plan);
     expect(process.exitCode).toBeUndefined();
   });
 
@@ -183,6 +186,7 @@ describe("moldesk workflow plan", () => {
     state.planWorkflow.mockReturnValue({ valid: true, diagnostics: [], plan });
     await run("plan", workflowFile, "--json");
     expect(Buffer.compare(state.planWorkflow.mock.calls[0]![0] as Buffer, bytes)).toBe(0);
+    expect(Buffer.compare(state.storeWorkflowPlan.mock.calls[0]![0] as Buffer, bytes)).toBe(0);
   });
 
   it("rejects duplicate --input bindings before planning", async () => {
@@ -280,6 +284,80 @@ describe("moldesk workflow run", () => {
     await run("run", "approval-1", "--json");
     expect(singleJson()).toMatchObject({ status: "error" });
     expect(process.listenerCount("SIGTERM")).toBe(baseline);
+  });
+});
+
+describe("moldesk workflow prune", () => {
+  const report = {
+    applied: false,
+    cacheCutoff: "2026-01-01T00:00:00.000Z",
+    artifactCutoff: "2025-11-01T00:00:00.000Z",
+    cacheEntries: [
+      {
+        cacheKey: "a".repeat(64),
+        generationId: "c".repeat(32),
+        createdAt: "2025-01-01T00:00:00.000Z",
+      },
+    ],
+    artifacts: [
+      {
+        artifactId: "run-1:import:structure",
+        runId: "run-1",
+        stepId: "import",
+        relativePath: "steps/import/attempt-1/structure.pdb",
+        sha256: "b".repeat(64),
+        sizeBytes: 10,
+        finishedAt: "2025-01-01T00:00:00.000Z",
+      },
+    ],
+    outcomes: [],
+    errors: [],
+    removedArtifacts: 0,
+    removedCacheEntries: 0,
+  };
+
+  it("reports by default and removes only with --apply", async () => {
+    state.pruneWorkflowData.mockReturnValue(report);
+    await run("prune", "--json");
+    expect(state.pruneWorkflowData).toHaveBeenCalledWith({ apply: false });
+    expect(singleJson()).toEqual({ status: "ok", ...report });
+
+    state.pruneWorkflowData.mockReset();
+    state.pruneWorkflowData.mockReturnValue({
+      ...report,
+      applied: true,
+      outcomes: [{ kind: "artifact", id: "run-1:import:structure", state: "completed" }],
+      removedArtifacts: 1,
+    });
+    logs.length = 0;
+    await run("prune", "--apply", "--json");
+    expect(state.pruneWorkflowData).toHaveBeenCalledWith({ apply: true });
+    expect(singleJson()).toMatchObject({ status: "ok", applied: true, removedArtifacts: 1 });
+  });
+
+  it("emits one JSON value with results and errors and exits 10 on partial failure", async () => {
+    const failure = {
+      kind: "artifact" as const,
+      id: "run-1:import:structure",
+      code: "EACCES",
+      message: "permission denied",
+    };
+    state.pruneWorkflowData.mockReturnValue({
+      ...report,
+      applied: true,
+      outcomes: [{ kind: "artifact", id: "run-1:import:structure", state: "pending", error: failure }],
+      errors: [failure],
+    });
+    await run("prune", "--apply", "--json");
+    const output = singleJson() as {
+      status: string;
+      code: string;
+      details: { errors: unknown[]; outcomes: unknown[] };
+    };
+    expect(output).toMatchObject({ status: "error", code: "WORKFLOW_PRUNE_FAILED" });
+    expect(output.details.errors).toEqual([failure]);
+    expect(output.details.outcomes).toHaveLength(1);
+    expect(process.exitCode).toBe(10);
   });
 });
 

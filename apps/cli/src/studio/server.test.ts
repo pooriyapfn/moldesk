@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -9,11 +10,13 @@ import {
   approveWorkflowPlan,
   getMoldeskPaths,
   getWorkflowStatus,
+  listAvailableModels,
   submitWorkflowRun,
 } from "@moldesk/core";
 import { startStudioServer, type StudioServer } from "./server.js";
 
 const example = fileURLToPath(new URL("../../../../examples/workflows/structure-analysis.yaml", import.meta.url));
+const boltzExample = fileURLToPath(new URL("../../../../examples/workflows/boltz-analysis.yaml", import.meta.url));
 const fixture = fileURLToPath(new URL("../../../../packages/visualizer/test/fixtures/1CRN.pdb", import.meta.url));
 
 let studio: StudioServer;
@@ -92,6 +95,122 @@ function rawGet(pathname: string, headers: Record<string, string>): Promise<numb
     });
     request.on("error", reject);
   });
+}
+
+const SEQUENCE = "TTCCPSIVARSNFNVCRLPGTPEAICATYTGCIIIPGATCPGDYAN";
+const BOLTZ_FINGERPRINT = `python-${"a".repeat(64)}`;
+
+function proteinCif(): string {
+  const fields = "group_PDB id type_symbol label_atom_id label_alt_id label_comp_id label_seq_id auth_seq_id pdbx_PDB_ins_code label_asym_id Cartn_x Cartn_y Cartn_z occupancy label_entity_id auth_asym_id auth_comp_id B_iso_or_equiv pdbx_PDB_model_num".split(" ");
+  const atoms = Array.from({ length: 4 }, (_, i) => ["CA", "CB"].map((atom, j) => `ATOM ${i * 2 + j + 1} C ${atom} . ALA ${i % 2 + 1} ${i % 2 + 1} ? A ${i % 2 * 3} ${(i >> 1) * 4 + j} 0 1 1 A ALA 90 1`)).flat();
+  return `data_prediction\nloop_\n_entity.id\n_entity.type\n1 polymer\n#\nloop_\n_struct_asym.id\n_struct_asym.entity_id\nA 1\n#\nloop_\n_entity_poly_seq.entity_id\n_entity_poly_seq.num\n_entity_poly_seq.mon_id\n1 1 ALA\n1 2 ALA\n#\nloop_\n${fields.map((f) => `_atom_site.${f}`).join("\n")}\n${atoms.join("\n")}\n#\n`;
+}
+
+function installFakeBoltz(targetPaths: ReturnType<typeof getMoldeskPaths>): string {
+  const manifest = listAvailableModels().find((entry) => entry.name === "boltz")!;
+  const installDir = path.join(targetPaths.models, manifest.name, manifest.modelVersion, BOLTZ_FINGERPRINT);
+  fs.mkdirSync(installDir, { recursive: true });
+  const record = {
+    schemaVersion: 1,
+    installationId: `installation-${BOLTZ_FINGERPRINT.slice(-8)}`,
+    model: manifest.name,
+    displayName: manifest.displayName,
+    modelVersion: manifest.modelVersion,
+    adapterVersion: manifest.adapterVersion,
+    runtime: {
+      kind: "python",
+      fingerprint: BOLTZ_FINGERPRINT,
+      python: {
+        version: "3.11",
+        executable: "/usr/bin/python3",
+        lockSha256: "a".repeat(64),
+        platform: "darwin-arm64",
+        platformSelected: true,
+        postInstall: [],
+      },
+    },
+    environmentFingerprint: `environment-${BOLTZ_FINGERPRINT.slice(-8)}`,
+    installDir,
+    ...(manifest.source ? { source: { repository: manifest.source.repository, revision: manifest.source.revision } } : {}),
+    assets: (manifest.assets ?? []).map((asset) => ({
+      id: asset.id,
+      path: path.join(installDir, "assets", asset.target),
+      sha256: asset.sha256,
+      sizeBytes: asset.sizeBytes ?? 0,
+    })),
+    manifestSha256: createHash("sha256").update(JSON.stringify(manifest)).digest("hex"),
+    verification: { passed: true },
+    dependencyLock: [],
+    installedAt: "2026-01-01T00:00:00.000Z",
+    verifiedAt: "2026-01-01T00:00:00.000Z",
+    status: "ready",
+  };
+  fs.writeFileSync(path.join(installDir, "installation.json"), JSON.stringify(record));
+  fs.mkdirSync(targetPaths.state, { recursive: true });
+  fs.writeFileSync(
+    path.join(targetPaths.state, "installed-models.json"),
+    JSON.stringify({ schemaVersion: 1, installations: [record] }, null, 2),
+  );
+  return installDir;
+}
+
+function fakeBoltzProvider(onStart: () => void, gate: Promise<void>) {
+  return {
+    kind: "python",
+    async inspect() {
+      return { kind: "python", available: true };
+    },
+    async prepare(request: { targetDir: string; runtimeFingerprint: string }) {
+      return { kind: "python", executable: request.targetDir, fingerprint: request.runtimeFingerprint };
+    },
+    async execute(request: { cwd: string }) {
+      onStart();
+      await gate;
+      const directory = path.join(request.cwd, "output", "boltz_results_protein", "predictions", "rec");
+      fs.mkdirSync(directory, { recursive: true });
+      fs.writeFileSync(path.join(directory, "rec_model_0.cif"), proteinCif());
+      fs.writeFileSync(path.join(directory, "confidence_rec_model_0.json"), JSON.stringify({ confidence_score: 0.9 }));
+      fs.writeFileSync(path.join(directory, "pae_rec_model_0.npz"), "synthetic");
+      return {
+        exitCode: 0,
+        stdoutPath: path.join(request.cwd, "stdout.log"),
+        stderrPath: path.join(request.cwd, "stderr.log"),
+      };
+    },
+    async remove() {},
+  };
+}
+
+function partialPost(
+  url: string,
+  headers: Record<string, string>,
+  partialBody: string,
+): { request: http.ClientRequest; response: Promise<{ status: number; body: string }> } {
+  const target = new URL(url);
+  let resolveResponse!: (value: { status: number; body: string }) => void;
+  let rejectResponse!: (error: unknown) => void;
+  const response = new Promise<{ status: number; body: string }>((resolve, reject) => {
+    resolveResponse = resolve;
+    rejectResponse = reject;
+  });
+  const request = http.request(
+    {
+      hostname: target.hostname,
+      port: Number(target.port),
+      path: target.pathname,
+      method: "POST",
+      headers,
+    },
+    (res) => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => (body += chunk));
+      res.on("end", () => resolveResponse({ status: res.statusCode ?? 0, body }));
+    },
+  );
+  request.on("error", rejectResponse);
+  request.write(partialBody);
+  return { request, response };
 }
 
 beforeAll(async () => {
@@ -181,7 +300,7 @@ describe("Studio server", () => {
     const { approval } = await approveWorkflowPlan(planned.plan.planId, { paths, confirm: () => true });
     const started = await json<{ runId: string; duplicate: boolean }>("/api/runs", {
       method: "POST",
-      body: JSON.stringify({ approvalId: approval.approvalId }),
+      body: JSON.stringify({ approvalId: approval.approvalId, planId: planned.plan.planId }),
     });
     expect(started.duplicate).toBe(false);
 
@@ -205,7 +324,7 @@ describe("Studio server", () => {
     // The same approval cannot start a second run.
     const again = await json<{ runId: string; duplicate: boolean }>("/api/runs", {
       method: "POST",
-      body: JSON.stringify({ approvalId: approval.approvalId }),
+      body: JSON.stringify({ approvalId: approval.approvalId, planId: planned.plan.planId }),
     });
     expect(again).toMatchObject({ runId: started.runId, duplicate: true });
   }, 20_000);
@@ -255,8 +374,9 @@ describe("Studio server hardening", () => {
 
     expect((await post({ approvalId: planId.slice(0, 4) })).status).toBe(400);
     expect((await post({ approvalId: 7 })).status).toBe(400);
+    expect((await post({ approvalId })).status).toBe(400);
 
-    const forged = await post({ approvalId: "00000000-0000-4000-8000-000000000000" });
+    const forged = await post({ approvalId: "00000000-0000-4000-8000-000000000000", planId });
     expect(forged.status).toBe(404);
     expect(await forged.json()).toMatchObject({ code: "WORKFLOW_APPROVAL_NOT_FOUND" });
 
@@ -267,6 +387,16 @@ describe("Studio server hardening", () => {
     } finally {
       store.close();
     }
+  });
+
+  it("rejects an approval that belongs to a different plan", async () => {
+    const { approvalId } = await plannedAndApproved();
+    const response = await call("/api/runs", {
+      method: "POST",
+      body: JSON.stringify({ approvalId, planId: "f".repeat(64) }),
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ code: "WORKFLOW_APPROVAL_PLAN_MISMATCH" });
   });
 
   it("rejects unsafe run and artifact IDs before touching core", async () => {
@@ -281,11 +411,15 @@ describe("Studio server hardening", () => {
     const page = await (await fetch(studio.url)).text();
     expect(page).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
     expect(page).toContain("moldesk workflow approve");
+    // Stale Plan responses are ignored after any draft or binding edit, and Run submits the plan.
+    expect(page).toContain("state.revision");
+    expect(page).toContain("revision !== state.revision");
+    expect(page).toContain("const planId = state.plan.planId");
   });
 
   it("replays only newer events on reconnect, each once, followed by a snapshot", async () => {
-    const { approvalId } = await plannedAndApproved();
-    const started = await json<{ runId: string }>("/api/runs", { method: "POST", body: JSON.stringify({ approvalId }) });
+    const { planId, approvalId } = await plannedAndApproved();
+    const started = await json<{ runId: string }>("/api/runs", { method: "POST", body: JSON.stringify({ approvalId, planId }) });
     await waitTerminal(started.runId);
 
     const full = parseSse(await (await call(`/api/runs/${started.runId}/events`)).text());
@@ -352,8 +486,8 @@ describe("Studio server hardening", () => {
   });
 
   it("previews structures offline under a sandbox CSP and rejects other artifacts", async () => {
-    const { approvalId } = await plannedAndApproved();
-    const started = await json<{ runId: string }>("/api/runs", { method: "POST", body: JSON.stringify({ approvalId }) });
+    const { planId, approvalId } = await plannedAndApproved();
+    const started = await json<{ runId: string }>("/api/runs", { method: "POST", body: JSON.stringify({ approvalId, planId }) });
     const snapshot = await waitTerminal(started.runId);
     const structure = snapshot.artifacts.find((artifact: { type: string }) => artifact.type === "protein_structure");
     const report = snapshot.artifacts.find((artifact: { type: string }) => artifact.type === "json");
@@ -373,5 +507,126 @@ describe("Studio server hardening", () => {
 
     const unknown = await call(`/api/runs/${started.runId}/artifacts/does-not-exist/preview`);
     expect(unknown.status).toBe(404);
+  }, 30_000);
+
+  it("stops new work, aborts active runs and awaits settlement on close", async () => {
+    const local = await startStudioServer({ workspaceRoot: studio.workspaceRoot, paths });
+    const planned = await fetch(`${local.url}/api/plan`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-studio-session": local.sessionSecret,
+        origin: local.url,
+      },
+      body: JSON.stringify({ source: workflowSource, inputs: { structure: "1CRN.pdb" } }),
+    });
+    const plan = (await planned.json()) as { plan: { planId: string } };
+    const { approval } = await approveWorkflowPlan(plan.plan.planId, { paths, confirm: () => true });
+    const started = await fetch(`${local.url}/api/runs`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-studio-session": local.sessionSecret,
+        origin: local.url,
+      },
+      body: JSON.stringify({ approvalId: approval.approvalId, planId: plan.plan.planId }),
+    });
+    expect(started.status).toBe(202);
+    const { runId } = (await started.json()) as { runId: string };
+
+    await local.close();
+    expect(TERMINAL).toContain(getWorkflowStatus(runId, { paths }).run.status);
+    await expect(fetch(`${local.url}/api/workspace`)).rejects.toThrow();
+  }, 20_000);
+
+  it("rejects a body that resolves during shutdown and drains the admitted run", async () => {
+    const raceRoot = fs.mkdtempSync(path.join(os.tmpdir(), "moldesk-studio-race-"));
+    const workspace = path.join(raceRoot, "workspace");
+    fs.mkdirSync(workspace);
+    fs.copyFileSync(boltzExample, path.join(workspace, "boltz-analysis.yaml"));
+    const racePaths = getMoldeskPaths({ MOLDESK_HOME: path.join(raceRoot, "home") });
+    installFakeBoltz(racePaths);
+
+    let resolveStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      resolveStarted = resolve;
+    });
+    let resolveGate!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      resolveGate = resolve;
+    });
+    const local = await startStudioServer({
+      workspaceRoot: workspace,
+      paths: racePaths,
+      execution: { runtimeProvider: fakeBoltzProvider(resolveStarted, gate) as never },
+    });
+    const source = fs.readFileSync(boltzExample, "utf8");
+    try {
+      const planned = await fetch(`${local.url}/api/plan`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-studio-session": local.sessionSecret,
+          origin: local.url,
+        },
+        body: JSON.stringify({ source, inputs: { sequence: SEQUENCE } }),
+      });
+      const plan = (await planned.json()) as { plan: { planId: string } };
+      const first = await approveWorkflowPlan(plan.plan.planId, { paths: racePaths, confirm: () => true });
+      const second = await approveWorkflowPlan(plan.plan.planId, { paths: racePaths, confirm: () => true });
+
+      const accepted = await fetch(`${local.url}/api/runs`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-studio-session": local.sessionSecret,
+          origin: local.url,
+        },
+        body: JSON.stringify({ approvalId: first.approval.approvalId, planId: plan.plan.planId }),
+      });
+      expect(accepted.status).toBe(202);
+      const { runId } = (await accepted.json()) as { runId: string };
+      await started;
+
+      const body = JSON.stringify({ approvalId: second.approval.approvalId, planId: plan.plan.planId });
+      const split = Math.floor(body.length / 2);
+      const pending = partialPost(
+        `${local.url}/api/runs`,
+        {
+          "content-type": "application/json",
+          "x-studio-session": local.sessionSecret,
+          origin: local.url,
+        },
+        body.slice(0, split),
+      );
+      await new Promise<void>((resolve) => pending.request.once("socket", () => resolve()));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      let closed = false;
+      const closing = local.close().then(() => {
+        closed = true;
+      });
+      pending.request.end(body.slice(split));
+      const response = await pending.response;
+      expect(response.status).toBe(503);
+      expect(JSON.parse(response.body)).toMatchObject({ code: "STUDIO_SHUTTING_DOWN" });
+
+      const store = WorkflowStore.open(racePaths);
+      try {
+        expect(store.getApproval(second.approval.approvalId)).toMatchObject({ runId: null, consumedAt: null });
+      } finally {
+        store.close();
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(closed).toBe(false);
+
+      resolveGate();
+      await closing;
+      expect(closed).toBe(true);
+      expect(TERMINAL).toContain(getWorkflowStatus(runId, { paths: racePaths }).run.status);
+    } finally {
+      resolveGate();
+      fs.rmSync(raceRoot, { recursive: true, force: true });
+    }
   }, 30_000);
 });

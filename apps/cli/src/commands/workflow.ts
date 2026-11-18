@@ -10,6 +10,7 @@ import {
   getWorkflowArtifacts,
   getWorkflowStatus,
   planWorkflow,
+  pruneWorkflowData,
   resumeWorkflowRun,
   storeWorkflowPlan,
   submitWorkflowRun,
@@ -252,7 +253,7 @@ export function registerWorkflowCommand(program: Command): void {
           reportDiagnostics("WORKFLOW_PLAN_FAILED", result.diagnostics, options.json);
           return;
         }
-        storeWorkflowPlan(source.toString("utf8"), result.plan);
+        storeWorkflowPlan(source, result.plan);
         if (options.json) {
           console.log(JSON.stringify({ status: "ok", ...result.plan }, null, 2));
         } else {
@@ -383,6 +384,52 @@ export function registerWorkflowCommand(program: Command): void {
           console.log(JSON.stringify({ status: "ok", runId, runStatus: run.status, cancelRequested: run.cancelRequested }, null, 2));
         } else {
           console.log(`${run.status} ${runId} (cancellation requested)`);
+        }
+      } catch (error) {
+        reportFailure(error, options.json);
+      }
+    });
+
+  workflow
+    .command("prune")
+    .description("Report or apply explicit retention for workflow caches and artifacts")
+    .option("--apply", "remove the reported cache entries and artifact files")
+    .option("--json", "print JSON")
+    .action((options: { apply?: boolean; json?: boolean }) => {
+      try {
+        const result = pruneWorkflowData({ apply: options.apply === true });
+        if (options.json) {
+          if (result.errors.length > 0) {
+            reportFailure(
+              new MoldeskError({
+                code: "WORKFLOW_PRUNE_FAILED",
+                message: `Workflow prune completed ${result.removedArtifacts} artifact and ${result.removedCacheEntries} cache deletions with ${result.errors.length} error(s).`,
+                remediation: "Fix the reported paths or permissions, then run `moldesk workflow prune --apply --json` again.",
+                details: result as unknown as Record<string, unknown>,
+              }),
+              true,
+            );
+            return;
+          }
+          console.log(JSON.stringify({ status: "ok", ...result }, null, 2));
+        } else {
+          if (result.applied) {
+            console.log(
+              `Removed ${result.removedArtifacts} artifacts and ${result.removedCacheEntries} cache entries.`,
+            );
+          } else {
+            console.log(
+              `Would prune ${result.cacheEntries.length} cache entries (before ${result.cacheCutoff}) and ` +
+                `${result.artifacts.length} artifacts (before ${result.artifactCutoff}).`,
+            );
+            if (result.cacheEntries.length + result.artifacts.length > 0) {
+              console.log("Re-run with --apply to remove them.");
+            }
+          }
+          for (const error of result.errors) {
+            console.error(`${error.kind} ${error.id}: ${error.code}: ${error.message}`);
+          }
+          if (result.errors.length > 0) process.exitCode = 10;
         }
       } catch (error) {
         reportFailure(error, options.json);

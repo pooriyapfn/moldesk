@@ -194,6 +194,8 @@ Use this when the user wants a repeatable pipeline rather than one model run. Th
 
    Report results honestly: these are computations, not experimental validation, and a cancelled or failed run is a result to report, not to hide or retry silently.
 
+   Retention is explicit, never automatic. When the user asks to reclaim space, run `moldesk workflow prune --json` to show what would be removed, then rerun `moldesk workflow prune --apply --json` only with their agreement. It reports old CPU cache entries and artifacts of succeeded or cancelled runs; run history and approvals stay.
+
 ---
 
 ## Reporting back

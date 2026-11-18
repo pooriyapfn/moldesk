@@ -116,15 +116,15 @@ Prints the stored plan, then asks the person to confirm on a human terminal. Wit
 
 ## `moldesk workflow run <approval-id> [--json]`
 
-Consumes the one-use receipt, claims the run, executes ready steps in planned order, and waits in the foreground. A second submission with the same receipt returns the original `runId` with `duplicate: true` and starts no second executor. JSON result: `status` (`ok` for a good run, or `failed`/`cancelled`/`interrupted`), `runId`, `planId`, `runStatus`, `steps[]`, `artifacts[]`, `events[]`, `runDir`, optional `error`, and `duplicate`.
+Consumes the one-use receipt after confirming it belongs to the expected plan, claims the run, executes ready steps in planned order, and waits in the foreground. A receipt for another plan fails with `WORKFLOW_APPROVAL_PLAN_MISMATCH` without staging or consuming it. A second submission with the same receipt returns the original `runId` with `duplicate: true` and starts no second executor. JSON result: `status` (`ok` for a good run, or `failed`/`cancelled`/`interrupted`), `runId`, `planId`, `runStatus`, `steps[]`, `artifacts[]`, `events[]`, `runDir`, optional `error`, and `duplicate`.
 
 ## `moldesk workflow status <run-id> [--json]`
 
-Prints the durable state from SQLite. Result: `status: "ok"`, `runId`, `planId`, `runStatus` (`queued`, `running`, `succeeded`, `failed`, `cancelled`, `interrupted`), `steps[]` (each `id`, `uses`, `status`, `attempt`, optional `error`, optional `outputs`, and `childRunId` for a model step that produced a result), `artifacts[]`, `events[]` (append-only, increasing `id`) and `runDir`. Step `status` is `pending`, `running`, `succeeded`, `cached` (reused from an identical earlier CPU step; a success), `failed`, `cancelled`, or `skipped` (never started because the run was cancelled or stopped).
+Prints the durable state from SQLite. Result: `status: "ok"`, `runId`, `planId`, `runStatus` (`queued`, `running`, `succeeded`, `failed`, `cancelled`, `interrupted`), `steps[]` (each `id`, `uses`, `status`, `attempt`, optional `error`, optional `outputs`, and `childRunId` for a model step, exposed as soon as the child run record is durable, while it runs and after any terminal outcome), `artifacts[]`, `events[]` (append-only, increasing `id`) and `runDir`. Step `status` is `pending`, `running`, `succeeded`, `cached` (reused from an identical earlier CPU step; a success), `failed`, `cancelled`, or `skipped` (never started because the run was cancelled or stopped).
 
 ## `moldesk workflow artifacts <run-id> [--json]`
 
-Lists committed artifacts with `id`, `type`, `format`, `relativePath`, `sha256`, `sizeBytes`, `producerStepId`, `stepId`, `createdAt`, plus `path` and `verified`. `verified` is false when the file is missing, outside the run, or its hash changed; do not use an unverified artifact.
+Lists committed artifacts with `id`, `type`, `format`, `relativePath`, `sha256`, `sizeBytes`, `producerStepId`, `stepId`, `createdAt`, plus `path`, `verified` and `pruned`. `verified` is false when the file is missing, outside the run, or its hash changed. `pruned: true` means explicit retention removed the file, which is different from a damaged artifact; do not use an unverified artifact.
 
 ## `moldesk workflow resume <run-id> [--json]`
 
@@ -134,11 +134,15 @@ Resumes an `interrupted` or `failed` run (or a `running` run whose owner is gone
 
 Records a durable cancellation request. The owning process turns it into an abort for model execution and checks it before publishing CPU outputs. Result: `status`, `runId`, `runStatus`, `cancelRequested`. Inspect with `status`; a run that already finished is unchanged.
 
+## `moldesk workflow prune [--apply] [--json]`
+
+Explicit retention. Without `--apply` it only reports candidates and leaves deletion state untouched; removal requires `--apply`. CPU cache entries older than 30 days are removed, and artifacts of `succeeded` or `cancelled` runs older than 90 days are removed. Plans, approvals, run and step history, events, and artifacts needed by active or resumable runs are preserved. Pending deletions from a failed or interrupted apply are retried by the next `--apply`, and a refreshed cache generation supersedes an older pending selection. Completion is recorded durably, so `artifacts` reports those files as `pruned` rather than damaged. Result: `status`, `applied`, `cacheCutoff`, `artifactCutoff`, `cacheEntries[]`, `artifacts[]`, per-entry `outcomes[]`, `errors[]`, `removedArtifacts`, and `removedCacheEntries`. A partial failure prints one JSON error value with `code: "WORKFLOW_PRUNE_FAILED"`, the results under `details`, and exits `10`.
+
 ## `moldesk studio --workspace <dir> [--no-open] [--json]`
 
 Starts a loopback-only Studio (`127.0.0.1`, OS-assigned port) for a workflow workspace. Open the printed URL, load a workspace YAML draft, edit inputs, validate and plan, approve the plan in a terminal, paste the approval receipt, then click Run. The page shows the read-only DAG and node details from the core plan, streams committed run events, and exposes status, cancellation, resume, artifact downloads and offline structure previews. `--no-open` keeps the launch scriptable; the process stays in the foreground until Ctrl+C.
 
-Studio never creates approvals. After Plan it shows the plan ID and the command `moldesk workflow approve <planId> --json`; a person runs that in a terminal (core requires an interactive confirmation), then pastes the returned `approvalId` into Studio. Run is enabled only with a selected plan and a pasted `approvalId`, and starts that one-use receipt through the same submission service as the CLI. A draft or binding edit clears the selected plan and the pasted receipt so a stale plan cannot be run. Requests are limited to the configured workspace and managed run artifacts; mutations require the exact loopback Origin and the per-launch session.
+Studio never creates approvals. After Plan it shows the plan ID and the command `moldesk workflow approve <planId> --json`; a person runs that in a terminal (core requires an interactive confirmation), then pastes the returned `approvalId` into Studio. Run is enabled only with a selected plan and a pasted `approvalId`, and submits both the selected `planId` and the receipt through the same submission service as the CLI. Core rejects a receipt that belongs to another plan. Plan responses carry the draft revision they were computed from; any YAML or input edit makes an in-flight Plan response stale and it is ignored. A draft or binding edit clears the selected plan and the pasted receipt so a stale plan cannot be run. Requests are limited to the configured workspace and managed run artifacts; mutations require the exact loopback Origin and the per-launch session. File inputs are rechecked against the canonical workspace before they are opened. Shutdown stops new runs and resumes, aborts active controllers, and waits for their executions to settle before the server closes.
 
 ```sh
 node apps/cli/dist/index.js studio --workspace "$PWD" --no-open

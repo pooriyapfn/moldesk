@@ -37,6 +37,11 @@ export interface RunModelOptions {
   onLog?: (stream: "stdout" | "stderr", chunk: string) => void;
   /** Injected for testability; defaults to a real `PythonRuntimeProvider`. */
   runtimeProvider?: RuntimeProvider;
+  /**
+   * Called with the child run ID after its initial record is durable and before the provider runs,
+   * so a caller such as a workflow can expose and link the model run while it is still in flight.
+   */
+  onRunCreated?: (runId: string) => void;
   /** Create the offline molecular report for a successful run when the adapter describes one. Default true. */
   visualize?: boolean;
   /** `"local"` (default) runs on this machine; `"runpod"` runs on rented compute and requires `cloud`. */
@@ -223,6 +228,7 @@ export async function runModel(
   });
   if (!snapshot.ok) return { status: snapshot.record.status as RunModelResult["status"], record: snapshot.record };
   const { record, startedAt, storedInputPath, companionInputs } = snapshot;
+  options.onRunCreated?.(record.id);
 
   const runContext: RunContext = {
     manifestName: manifest.name,
