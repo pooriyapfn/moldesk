@@ -93,6 +93,8 @@ export interface CreateRunSnapshotParams {
   suppliedParams: Record<string, unknown>;
   effectiveParams: Record<string, unknown>;
   signal?: AbortSignal;
+  /** Identity the copied primary input must have. Checked on the stored bytes, before companions. */
+  expectedInput?: { readonly sha256: string; readonly sizeBytes: number };
 }
 
 export type RunSnapshot =
@@ -144,6 +146,17 @@ export async function createRunSnapshot(params: CreateRunSnapshotParams): Promis
     fs.copyFileSync(resolvedInputPath, storedInputPath);
     const inputSha256 = await sha256File(storedInputPath);
     inputRecords.push({ originalPath: resolvedInputPath, storedPath: storedInputPath, sha256: inputSha256, role: "job" });
+    if (params.expectedInput) {
+      // Guard the copied bytes inference will actually read, not a pre-copy hash of the source.
+      const storedSize = fs.statSync(storedInputPath).size;
+      if (inputSha256 !== params.expectedInput.sha256 || storedSize !== params.expectedInput.sizeBytes) {
+        throw new MoldeskError({
+          code: "RUN_INPUT_CHANGED",
+          message: "The input changed after it was verified; the copied snapshot does not match the expected identity.",
+          remediation: "Prepare and verify the input again, then retry.",
+        });
+      }
+    }
 
     // Models whose job file references separate companion files (e.g. DiffDock-L's
     // protein PDB + ligand file) declare them via `resolveCompanionInputs`, given the

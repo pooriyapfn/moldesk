@@ -1,10 +1,14 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getMoldeskPaths, type InstallCommandRunner, type ExecuteRequest, type ExecutionResult, type RuntimeProvider } from "@moldesk/runtime";
 import { listAvailableModels } from "@moldesk/registry";
+import { adapterCatalog } from "@moldesk/adapters";
 import { createInstallationPlan, installModel } from "./installation.js";
+import { digest } from "./hash.js";
+import { listInstalledModels } from "./install-state.js";
 import { runModel } from "./run.js";
 
 const hashFailure = vi.hoisted(() => ({ message: undefined as string | undefined }));
@@ -292,4 +296,207 @@ describe("runModel", () => {
     expect(result.exportError?.code).toBe("OUTPUT_COLLISION");
     expect(fs.readFileSync(path.join(exportDir, "input.fa"), "utf8")).toBe("pre-existing");
   });
+});
+
+describe("runModel expectation guards and callback safety", () => {
+  const okExecution = (request: ExecuteRequest) => ({
+    exitCode: 0,
+    stdoutPath: path.join(request.cwd, "stdout.log"),
+    stderrPath: path.join(request.cwd, "stderr.log"),
+  });
+  const runIds = (paths: ReturnType<typeof tempPaths>) => (fs.existsSync(paths.runs) ? fs.readdirSync(paths.runs) : []);
+  const sha = (file: string) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+
+  async function ready() {
+    const paths = tempPaths();
+    await installFixture(paths);
+    const inputPath = writeInputFixture(paths.home);
+    const installed = listInstalledModels(paths)[0]!;
+    const expectedInstallation = {
+      installationId: installed.installationId,
+      // runModel compares against the catalog manifest digest (the fixture installs a trimmed copy).
+      manifestSha256: digest(listAvailableModels().find((item) => item.name === "proteinmpnn")!),
+      runtimeFingerprint: installed.runtime.fingerprint,
+      environmentFingerprint: installed.environmentFingerprint,
+    };
+    const expectedInput = { sha256: sha(inputPath), sizeBytes: fs.statSync(inputPath).size };
+    return { paths, inputPath, expectedInstallation, expectedInput };
+  }
+
+  it("runs unchanged when the guards are omitted and succeeds when they match", async () => {
+    const { paths, inputPath, expectedInput, expectedInstallation } = await ready();
+    const provider = fakeProvider((request) => {
+      writeSequenceOutput(request);
+      return okExecution(request);
+    });
+    expect((await runModel("proteinmpnn", inputPath, { paths, runtimeProvider: provider })).status).toBe("succeeded");
+    const guarded = await runModel("proteinmpnn", inputPath, { paths, runtimeProvider: provider, expectedInput, expectedInstallation });
+    expect(guarded.status).toBe("succeeded");
+  }, 20000);
+
+  it("rejects malformed expectations before allocating a run directory", async () => {
+    const { paths, inputPath, expectedInstallation } = await ready();
+    const bad: Array<Record<string, unknown>> = [
+      { expectedInput: { sha256: "ABC", sizeBytes: 4 } },
+      { expectedInput: { sha256: "a".repeat(64), sizeBytes: 0 } },
+      { expectedInput: { sha256: "a".repeat(64), sizeBytes: 1.5 } },
+      { expectedInput: { sha256: "a".repeat(64), sizeBytes: 4, extra: 1 } },
+      { expectedInput: "x" },
+      { expectedInstallation: { ...expectedInstallation, installationId: "" } },
+      { expectedInstallation: { ...expectedInstallation, manifestSha256: "zz" } },
+      { expectedInstallation: { installationId: "x" } },
+    ];
+    for (const options of bad) {
+      const error = await runModel("proteinmpnn", inputPath, { paths, ...(options as object) }).catch((e) => e);
+      expect(error.code, JSON.stringify(options)).toBe("INVALID_RUN_EXPECTATION");
+    }
+    expect(runIds(paths)).toEqual([]);
+  });
+
+  it("rejects expectations for cloud runs before validating them or building any cloud dependency", async () => {
+    const { paths, inputPath } = await ready();
+    let touched = false;
+    const options = {
+      paths,
+      compute: "runpod" as const,
+      expectedInput: { sha256: "not-valid", sizeBytes: -1 },
+      get cloudDeps() {
+        touched = true;
+        return undefined;
+      },
+    };
+    const error = await runModel("proteinmpnn", inputPath, options).catch((e) => e);
+    expect(error.code).toBe("RUN_EXPECTATION_UNSUPPORTED");
+    expect(touched).toBe(false);
+    expect(runIds(paths)).toEqual([]);
+  });
+
+  it("rejects a changed installation before allocation and before the provider", async () => {
+    const { paths, inputPath, expectedInstallation } = await ready();
+    let launched = false;
+    for (const field of ["installationId", "manifestSha256", "runtimeFingerprint", "environmentFingerprint"] as const) {
+      const changed = { ...expectedInstallation, [field]: field === "manifestSha256" ? "b".repeat(64) : "different" };
+      const error = await runModel("proteinmpnn", inputPath, {
+        paths,
+        expectedInstallation: changed,
+        runtimeProvider: fakeProvider((request) => {
+          launched = true;
+          return okExecution(request);
+        }),
+      }).catch((e) => e);
+      expect(error.code, field).toBe("RUN_INSTALLATION_CHANGED");
+    }
+    expect(launched).toBe(false);
+    expect(runIds(paths)).toEqual([]);
+  });
+
+  it("finalizes a failed child with RUN_INPUT_CHANGED when the copied bytes differ, before the provider", async () => {
+    const { paths, inputPath, expectedInput } = await ready();
+    let launched = false;
+    const result = await runModel("proteinmpnn", inputPath, {
+      paths,
+      expectedInput: { ...expectedInput, sha256: "c".repeat(64) },
+      runtimeProvider: fakeProvider((request) => {
+        launched = true;
+        return okExecution(request);
+      }),
+    });
+    expect(launched).toBe(false);
+    expect(result.status).toBe("failed");
+    expect(result.record.error?.code).toBe("RUN_INPUT_CHANGED");
+    expect(result.record.input[0]).toMatchObject({ role: "job", sha256: expectedInput.sha256 });
+    const onDisk = JSON.parse(fs.readFileSync(path.join(result.record.command.cwd, "run.json"), "utf8"));
+    expect(onDisk.status).toBe("failed");
+    // Size is compared too.
+    const sized = await runModel("proteinmpnn", inputPath, { paths, expectedInput: { ...expectedInput, sizeBytes: expectedInput.sizeBytes + 1 } });
+    expect(sized.record.error?.code).toBe("RUN_INPUT_CHANGED");
+  });
+
+  it("catches a source changed between preflight and snapshot using the stored bytes", async () => {
+    const { paths, inputPath, expectedInput } = await ready();
+    const validate = vi.spyOn(adapterCatalog["proteinmpnn"]!, "validateInput").mockImplementation(async () => {
+      fs.writeFileSync(inputPath, "ATOM      1  N   MET A   2\n");
+    });
+    let launched = false;
+    try {
+      const result = await runModel("proteinmpnn", inputPath, {
+        paths,
+        expectedInput,
+        runtimeProvider: fakeProvider((request) => {
+          launched = true;
+          return okExecution(request);
+        }),
+      });
+      expect(result.record.error?.code).toBe("RUN_INPUT_CHANGED");
+      expect(launched).toBe(false);
+    } finally {
+      validate.mockRestore();
+    }
+  });
+
+  it("finalizes a failed child, never starts the provider and leaves no preparing record when the callback throws", async () => {
+    const { paths, inputPath } = await ready();
+    let launched = false;
+    const result = await runModel("proteinmpnn", inputPath, {
+      paths,
+      onRunCreated: () => {
+        throw new Error("journal write failed");
+      },
+      runtimeProvider: fakeProvider((request) => {
+        launched = true;
+        return okExecution(request);
+      }),
+    });
+    expect(launched).toBe(false);
+    expect(result.status).toBe("failed");
+    expect(result.record.error?.message).toContain("journal write failed");
+    const onDisk = JSON.parse(fs.readFileSync(path.join(result.record.command.cwd, "run.json"), "utf8"));
+    expect(onDisk.status).toBe("failed");
+    expect(onDisk.finishedAt).toBeDefined();
+  });
+
+  it("finalizes a cancelled child without launching when aborted during the callback or command preparation", async () => {
+    const { paths, inputPath } = await ready();
+    let launched = false;
+    const provider = fakeProvider((request) => {
+      launched = true;
+      return okExecution(request);
+    });
+
+    const first = new AbortController();
+    const duringCallback = await runModel("proteinmpnn", inputPath, { paths, signal: first.signal, onRunCreated: () => first.abort(), runtimeProvider: provider });
+    expect(duringCallback).toMatchObject({ status: "cancelled", record: { error: { code: "RUN_CANCELLED" } } });
+
+    const second = new AbortController();
+    const original = adapterCatalog["proteinmpnn"]!.command;
+    const command = vi.spyOn(adapterCatalog["proteinmpnn"]!, "command").mockImplementation(async (context) => {
+      second.abort();
+      return original.call(adapterCatalog["proteinmpnn"]!, context);
+    });
+    try {
+      const duringCommand = await runModel("proteinmpnn", inputPath, { paths, signal: second.signal, runtimeProvider: provider });
+      expect(duringCommand).toMatchObject({ status: "cancelled", record: { error: { code: "RUN_CANCELLED" } } });
+    } finally {
+      command.mockRestore();
+    }
+    expect(launched).toBe(false);
+  });
+
+  it("calls the callback after the durable record exists and before the provider starts", async () => {
+    const { paths, inputPath } = await ready();
+    const events: string[] = [];
+    const result = await runModel("proteinmpnn", inputPath, {
+      paths,
+      onRunCreated: (id) => {
+        events.push(`callback:${JSON.parse(fs.readFileSync(path.join(paths.runs, id, "run.json"), "utf8")).status}`);
+      },
+      runtimeProvider: fakeProvider((request) => {
+        events.push("provider");
+        writeSequenceOutput(request);
+        return okExecution(request);
+      }),
+    });
+    expect(result.status).toBe("succeeded");
+    expect(events).toEqual(["callback:preparing", "provider"]);
+  }, 20000);
 });

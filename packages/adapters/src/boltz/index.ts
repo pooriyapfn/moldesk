@@ -16,6 +16,7 @@ import type {
 } from "../index.js";
 import { collectGlobOutputs } from "../outputs.js";
 import { boltzOperation } from "./operation.js";
+import { boltzOperationRuntime } from "./operation-runtime.js";
 import { describeBoltzVisualization } from "./visualization.js";
 
 /**
@@ -118,6 +119,7 @@ function checkYamlJobStructure(inputPath: string, text: string): void {
 export const boltzAdapter: ModelAdapterDefinition = {
   modelName: "boltz",
   operation: boltzOperation,
+  operationRuntime: boltzOperationRuntime,
   params: PARAMS,
 
   async validateInput(inputPath: string): Promise<void> {

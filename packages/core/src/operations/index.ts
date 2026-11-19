@@ -25,3 +25,13 @@ export {
 } from "./registry.js";
 export type { CreateOperationRegistryOptions, OperationRegistry } from "./registry.js";
 export { validateOperationContract } from "./validation.js";
+export { runModelOperation } from "./run-model.js";
+export type {
+  ModelOperationArtifact,
+  ModelOperationInput,
+  OperationFileIdentity,
+  ResolvedModelOutputGroup,
+  RunModelOperationDeps,
+  RunModelOperationOptions,
+  RunModelOperationResult,
+} from "./run-model.js";

@@ -108,6 +108,11 @@ export interface ModelAdapterDefinition {
    * enforces. Core assembles the full contract from this plus `params` and the registry manifest.
    */
   readonly operation?: import("./operation-contract.js").ModelOperationMetadata;
+  /**
+   * Optional executable integrations (compatibility presets, output associations), deliberately
+   * separate from the serializable `operation` metadata. Native execution needs none of them.
+   */
+  readonly operationRuntime?: import("./operation-runtime.js").ModelOperationRuntime;
   validateInput(inputPath: string): Promise<void>;
   installPlan(context: InstallContext): Promise<InstallPlan>;
   command(context: RunContext): Promise<import("@moldesk/registry").CommandSpec>;
@@ -184,6 +189,19 @@ export type {
   OperationValueDescriptor,
   ToolOperationContract,
 } from "./operation-contract.js";
+export { MODEL_PRESET_ID_PATTERN, validateModelOperationRuntime } from "./operation-runtime.js";
+export type {
+  ModelOperationPreset,
+  ModelOperationProjection,
+  ModelOperationRuntime,
+  ModelOutputGroup,
+  PreparedOperationInput,
+} from "./operation-runtime.js";
+export { MAX_PROTEIN_SEQUENCE_LENGTH, normalizeProteinSequence } from "./protein-sequence.js";
+export { boltzPredictionSidecarPath, groupBoltzPredictionOutputs, parseBoltzPredictionPath } from "./boltz/artifacts.js";
+export type { BoltzPredictionIdentity, BoltzPredictionOutputGroup } from "./boltz/artifacts.js";
+export { buildBoltzMonomerInput } from "./boltz/operation-runtime.js";
+export type { BoltzMonomerInput } from "./boltz/operation-runtime.js";
 export { ReportBuilder } from "./visualization.js";
 export { validateParams, type ParamValidationResult } from "./params.js";
 

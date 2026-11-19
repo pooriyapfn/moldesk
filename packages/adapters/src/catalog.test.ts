@@ -72,4 +72,14 @@ describe("adapterCatalog", () => {
     expect(errors.join("\n")).toContain("no resolveParamDefaults hook");
     expect([...errors].sort()).toEqual(errors);
   });
+
+  it("keeps executable runtime hooks optional and validates declared ones at build time", () => {
+    for (const [name, adapter] of Object.entries(adapterCatalog)) {
+      if (name !== "boltz") expect(adapter.operationRuntime).toBeUndefined();
+    }
+    const manifests = Object.keys(adapterCatalog).map((name) => ({ name, status: "available" as const }));
+    expect(validateAdapterCatalog(manifests)).toEqual([]);
+    const broken = { ...adapterCatalog["proteinmpnn"]!, operationRuntime: { presets: [{ id: "bad" }] } } as unknown as ModelAdapterDefinition;
+    expect(validateAdapterCatalog(manifests, { ...adapterCatalog, proteinmpnn: broken }).join("\n")).toMatch(/operation runtime/);
+  });
 });

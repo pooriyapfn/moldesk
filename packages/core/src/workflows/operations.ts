@@ -1,5 +1,6 @@
 import { STRUCTURE_EXTENSIONS } from "../analysis/structure-input.js";
-import { MoldeskError } from "../errors.js";
+import { MAX_PROTEIN_SEQUENCE_LENGTH, buildBoltzMonomerInput, normalizeProteinSequence } from "@moldesk/adapters";
+import type { BoltzMonomerInput } from "@moldesk/adapters";
 
 export type WorkflowValueType = "structure_file" | "protein_sequence" | "protein_structure" | "json";
 
@@ -32,10 +33,7 @@ export interface WorkflowOperation {
 
 export const WORKFLOW_INPUT_TYPES = ["structure_file", "protein_sequence"] as const;
 
-export const MAX_PROTEIN_SEQUENCE_LENGTH = 4096;
-
 const STRUCTURE_FORMATS = STRUCTURE_EXTENSIONS;
-const STANDARD_AMINO_ACIDS = /^[ACDEFGHIKLMNPQRSTVWY]+$/;
 
 export const WORKFLOW_OPERATIONS = {
   "moldesk/import-structure@1": {
@@ -76,48 +74,6 @@ export function workflowOperationCatalog(): WorkflowOperation[] {
   return WORKFLOW_OPERATION_IDS.map((uses) => WORKFLOW_OPERATIONS[uses]);
 }
 
-export function normalizeProteinSequence(value: unknown): string {
-  if (typeof value !== "string") {
-    throw new MoldeskError({
-      code: "INVALID_PROTEIN_SEQUENCE",
-      message: "Protein sequence input must be a plain sequence string, not a structured model job.",
-      remediation: "Pass one chain of standard amino-acid letters, for example ACDEFGHIKLMNPQRSTVWY.",
-    });
-  }
-  const sequence = value.trim().toUpperCase();
-  if (sequence.length === 0) {
-    throw new MoldeskError({
-      code: "INVALID_PROTEIN_SEQUENCE",
-      message: "Protein sequence input is empty.",
-      remediation: "Provide at least one standard amino-acid letter.",
-    });
-  }
-  if (sequence.length > MAX_PROTEIN_SEQUENCE_LENGTH) {
-    throw new MoldeskError({
-      code: "INVALID_PROTEIN_SEQUENCE",
-      message: `Protein sequence has ${sequence.length} residues; the single-chain limit is ${MAX_PROTEIN_SEQUENCE_LENGTH}.`,
-      remediation: "Shorten the sequence to one supported chain.",
-    });
-  }
-  if (!STANDARD_AMINO_ACIDS.test(sequence)) {
-    throw new MoldeskError({
-      code: "INVALID_PROTEIN_SEQUENCE",
-      message: "Protein sequence contains characters outside the standard amino-acid alphabet.",
-      remediation: "Use only ACDEFGHIKLMNPQRSTVWY.",
-    });
-  }
-  return sequence;
-}
-
-/** Boltz job for one protein chain with an empty MSA, matching examples/boltz/protein.yaml. */
-export interface BoltzMonomerInput {
-  version: 1;
-  sequences: [{ protein: { id: "A"; sequence: string; msa: "empty" } }];
-}
-
-export function buildBoltzMonomerInput(value: unknown): BoltzMonomerInput {
-  return {
-    version: 1,
-    sequences: [{ protein: { id: "A", sequence: normalizeProteinSequence(value), msa: "empty" } }],
-  };
-}
+// Sequence normalization and the Boltz monomer job are adapter-owned; re-exported for compatibility.
+export { MAX_PROTEIN_SEQUENCE_LENGTH, buildBoltzMonomerInput, normalizeProteinSequence };
+export type { BoltzMonomerInput };

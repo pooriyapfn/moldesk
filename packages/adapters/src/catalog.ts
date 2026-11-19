@@ -1,6 +1,7 @@
 import type { ModelAdapterDefinition } from "./index.js";
 import type { ModelManifestV1 } from "@moldesk/registry";
 import { validateModelOperationMetadata } from "./operation-contract.js";
+import { validateModelOperationRuntime } from "./operation-runtime.js";
 import { proteinmpnnAdapter } from "./proteinmpnn/index.js";
 import { ligandmpnnAdapter } from "./ligandmpnn/index.js";
 import { boltzAdapter } from "./boltz/index.js";
@@ -55,6 +56,7 @@ export function validateAdapterCatalog(
         }),
       );
     }
+    if (adapter.operationRuntime !== undefined) errors.push(...validateModelOperationRuntime(adapter));
   }
 
   return errors.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));

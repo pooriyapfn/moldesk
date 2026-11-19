@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import Database from "better-sqlite3";
+import { adapterCatalog } from "@moldesk/adapters";
 import { listAvailableModels } from "@moldesk/registry";
 import { getMoldeskPaths, modelInstallDir, type ExecuteRequest, type MoldeskPaths } from "@moldesk/runtime";
 import { MoldeskError } from "../errors.js";
@@ -1241,6 +1243,158 @@ spec:
       });
       expect(calls).toBe(0);
     });
+  });
+});
+
+describe("workflow execution through the generic model runner", () => {
+  it("runs the legacy Boltz workflow through the adapter preset and output-group hook, publishing one structure", async () => {
+    const paths = tempPaths();
+    const preset = adapterCatalog["boltz"]!.operationRuntime!.presets![0]!;
+    const prepare = vi.spyOn(preset, "prepareInput");
+    const groups = vi.spyOn(adapterCatalog["boltz"]!.operationRuntime!, "describeOutputGroups");
+    const { execute } = boltzRun(paths, { runtimeProvider: boltzProvider() });
+    const summary = await execute();
+
+    expect(summary.status).toBe("succeeded");
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(groups).toHaveBeenCalledTimes(1);
+    const structure = summary.artifacts.find((artifact) => artifact.producerStepId === "predict")!;
+    expect(structure).toMatchObject({ type: "protein_structure", format: "mmcif" });
+    expect(structure.relativePath).toBe(path.join("steps", "predict", "attempt-1", "structure.cif"));
+    expect(summary.artifacts.filter((artifact) => artifact.producerStepId === "predict")).toHaveLength(1);
+    const store = WorkflowStore.open(paths);
+    try {
+      const outputs = store.latestAttempt(summary.runId, "predict")!.outputs!;
+      expect(Object.keys(outputs.outputs)).toEqual(["structure"]);
+      expect(outputs.fingerprints?.["operationContractSha256"]).toMatch(/^[0-9a-f]{64}$/);
+    } finally {
+      store.close();
+    }
+  }, 20000);
+
+  it("does not publish a new model operation when an unselected recorded sidecar is corrupt", async () => {
+    const paths = tempPaths();
+    modelHook.mutate = (result) => {
+      const sidecar = result.record.outputs.find((output) => output["id"] === "confidence")!;
+      fs.writeFileSync(sidecar["path"] as string, "corrupted");
+    };
+    const { execute } = boltzRun(paths, { runtimeProvider: boltzProvider() });
+    const summary = await execute();
+    const predict = summary.steps.find((step) => step.id === "predict")!;
+    expect(summary.status).toBe("failed");
+    expect(predict.error?.code).toBe("WORKFLOW_MODEL_OUTPUT_INVALID");
+    expect(summary.artifacts.filter((artifact) => artifact.producerStepId === "predict")).toEqual([]);
+    expect(summary.steps.find((step) => step.id === "analyze")?.status).toBe("skipped");
+  }, 20000);
+
+  it("exposes the durable child of a failed snapshot, but none for a preflight rejection", async () => {
+    const paths = tempPaths();
+    // The staged job changes after the runner verified it and before the snapshot copy.
+    const validate = vi.spyOn(adapterCatalog["boltz"]!, "validateInput").mockImplementation(async (inputPath) => {
+      fs.appendFileSync(inputPath, "# tampered\n");
+    });
+    const { execute } = boltzRun(paths, { runtimeProvider: boltzProvider() });
+    const failed = await execute();
+    validate.mockRestore();
+    const predict = failed.steps.find((step) => step.id === "predict")!;
+    expect(predict.status).toBe("failed");
+    expect(predict.error?.code).toBe("WORKFLOW_MODEL_FAILED");
+    expect(predict.childRunId).toEqual(expect.any(String));
+    expect(fs.existsSync(path.join(paths.runs, predict.childRunId!, "run.json"))).toBe(true);
+
+    const second = tempPaths();
+    modelHook.throwError = new MoldeskError({ code: "MODEL_NOT_INSTALLED", message: "gone", remediation: "install" });
+    const rejected = await boltzRun(second, { runtimeProvider: boltzProvider() }).execute();
+    const rejectedStep = rejected.steps.find((step) => step.id === "predict")!;
+    expect(rejectedStep.status).toBe("failed");
+    expect(rejectedStep.childRunId).toBeUndefined();
+  }, 30000);
+
+  it("starts no model process and keeps the interruption path when the child link fails or ownership is lost", async () => {
+    const paths = tempPaths();
+    let launched = false;
+    vi.spyOn(WorkflowStore.prototype, "recordChildRun").mockImplementation(() => {
+      throw new MoldeskError({ code: "WORKFLOW_OWNER_LOST", message: "lost", remediation: "none" });
+    });
+    const { submitted, execute } = boltzRun(paths, {
+      runtimeProvider: boltzProvider(() => {
+        launched = true;
+      }),
+    });
+    await expect(execute()).rejects.toMatchObject({ code: "WORKFLOW_OWNER_LOST" });
+    expect(launched).toBe(false);
+    expect(getWorkflowStatus(submitted.runId, { paths }).run.status).toBe("interrupted");
+  }, 20000);
+
+  it("reuses old completed model attempts without the contract fingerprint: no rerun, regrouping or fingerprint backfill", async () => {
+    const paths = tempPaths();
+    let calls = 0;
+    const provider = boltzProvider((request) => {
+      calls += 1;
+      writeBoltzOutputs(request);
+    });
+    const { submitted, execute } = boltzRun(paths, { runtimeProvider: provider });
+    const first = await execute();
+    expect(first.status).toBe("succeeded");
+    expect(calls).toBe(1);
+
+    const db = new Database(path.join(paths.state, "workflows.sqlite"));
+    try {
+      const row = db.prepare("SELECT attempt_id, output_json FROM step_attempts WHERE step_id = 'predict'").get() as { attempt_id: string; output_json: string };
+      const stored = JSON.parse(row.output_json);
+      delete stored.fingerprints.operationContractSha256;
+      db.prepare("UPDATE step_attempts SET output_json = ? WHERE attempt_id = ?").run(JSON.stringify(stored), row.attempt_id);
+    } finally {
+      db.close();
+    }
+    // Force a resume of the whole run by reopening it as interrupted.
+    const store = WorkflowStore.open(paths);
+    try {
+      const run = store.getRun(submitted.runId)!;
+      expect(run.status).toBe("succeeded");
+    } finally {
+      store.close();
+    }
+    const resumed = await resumeWorkflowRun(submitted.runId, { paths, runtimeProvider: provider });
+    expect(resumed.status).toBe("succeeded");
+    expect(calls).toBe(1);
+    const check = WorkflowStore.open(paths);
+    try {
+      expect(check.latestAttempt(submitted.runId, "predict")!.outputs!.fingerprints).not.toHaveProperty("operationContractSha256");
+    } finally {
+      check.close();
+    }
+  }, 30000);
+
+  it("never caches model results while CPU steps still hit their cache", async () => {
+    const paths = tempPaths();
+    let calls = 0;
+    const provider = boltzProvider((request) => {
+      calls += 1;
+      writeBoltzOutputs(request);
+    });
+    installFakeBoltz(paths);
+    const run = async () => {
+      const { submitted } = submitApproved(paths, exampleSource("boltz-analysis.yaml"), { sequence: SEQUENCE });
+      return executeWorkflowRun(submitted.runId, { paths, runtimeProvider: provider });
+    };
+    const first = await run();
+    const second = await run();
+    expect(calls).toBe(2);
+    expect(first.steps.find((step) => step.id === "predict")?.status).toBe("succeeded");
+    expect(second.steps.find((step) => step.id === "predict")?.status).toBe("succeeded");
+    expect(second.steps.find((step) => step.id === "analyze")?.status).toBe("cached");
+  }, 40000);
+
+  it("rejects a valid workflow when only its operation is changed to a native model ID", () => {
+    const paths = tempPaths();
+    const source = exampleSource("boltz-analysis.yaml");
+    expect(planWorkflow(source, { inputs: { sequence: SEQUENCE }, paths }).diagnostics.filter((d) => d.code !== "WORKFLOW_MODEL_NOT_INSTALLED")).toEqual([]);
+    const native = source.replace("moldesk/boltz@1", "moldesk/model/boltz@1");
+    expect(native).not.toBe(source);
+    const result = planWorkflow(native, { inputs: { sequence: SEQUENCE }, paths });
+    expect(result.valid).toBe(false);
+    expect(result.diagnostics.length).toBeGreaterThan(0);
   });
 });
 

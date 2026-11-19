@@ -8,7 +8,6 @@ import { MOLSTAR_VERSION, parseStructure } from "../analysis/molstar-model.js";
 import { readStructureInput } from "../analysis/structure-input.js";
 import { MoldeskError } from "../errors.js";
 import { digest, sha256File } from "../hash.js";
-import { runModel, type RunModelResult } from "../run.js";
 import { VERSION } from "../version.js";
 import {
   resolveWorkflowModelRequirement,
@@ -17,7 +16,8 @@ import {
   type WorkflowPlanStep,
   type WorkflowResolvedInput,
 } from "./compiler.js";
-import { buildBoltzMonomerInput } from "./operations.js";
+import { executeWorkflowModelStep, getWorkflowExecutionPolicies } from "./model-step.js";
+import { getWorkflowOperation } from "./operations.js";
 import {
   WorkflowStore,
   type RunOwner,
@@ -565,106 +565,6 @@ async function executeAnalysis(
   return { outputs: { report: output } };
 }
 
-async function executeBoltz(
-  paths: MoldeskPaths,
-  runDir: string,
-  step: WorkflowPlanStep,
-  attemptDir: string,
-  bindings: Record<string, WorkflowStageInput>,
-  options: WorkflowExecutionOptions,
-  signal: AbortSignal,
-  onChildRunCreated?: (childRunId: string) => void,
-): Promise<WorkflowAttemptOutputs> {
-  const sequence = bindings["sequence"]?.value;
-  if (!sequence) {
-    throw workflowError(
-      "WORKFLOW_MISSING_OUTPUT",
-      `Step "${step.id}" has no protein sequence binding.`,
-      "Bind the sequence input to the Boltz step.",
-    );
-  }
-  const job = buildBoltzMonomerInput(sequence);
-  const jobDir = path.join(attemptDir, "job");
-  fs.mkdirSync(jobDir, { recursive: true });
-  const jobPath = path.join(jobDir, "protein.yaml");
-  atomicWrite(jobPath, `${JSON.stringify(job, null, 2)}\n`);
-
-  const result: RunModelResult = await runModel("boltz", jobPath, {
-    paths,
-    runtime: "python",
-    params: { diffusion_samples: "1" },
-    signal,
-    onLog: options.onLog,
-    runtimeProvider: options.runtimeProvider,
-    ...(onChildRunCreated ? { onRunCreated: onChildRunCreated } : {}),
-    visualize: false,
-  });
-
-  if (result.status === "cancelled") {
-    throw workflowError("WORKFLOW_RUN_CANCELLED", "Boltz prediction was cancelled.", "Resume the run when ready.");
-  }
-  if (result.status !== "succeeded") {
-    throw workflowError(
-      "WORKFLOW_MODEL_FAILED",
-      `${result.record.error?.message ?? "Boltz prediction failed."} (child run ${result.record.id})`,
-      `Inspect the child model run ${result.record.id} for logs and retry.`,
-      { childRunId: result.record.id },
-    );
-  }
-
-  const structures = result.record.outputs.filter((output) => output.id === "structures");
-  if (structures.length !== 1) {
-    throw workflowError(
-      "WORKFLOW_MODEL_OUTPUT_INVALID",
-      `Boltz run ${result.record.id} produced ${structures.length} structure outputs; exactly one is required.`,
-      "Retry the model step with a single-chain job.",
-    );
-  }
-  const structure = structures[0]!;
-  if (path.extname(structure.path).toLowerCase() !== ".cif") {
-    throw workflowError(
-      "WORKFLOW_MODEL_OUTPUT_INVALID",
-      `Boltz structure output is not mmCIF: ${structure.path}.`,
-      "Retry the model step; the copied structure must be a .cif file.",
-    );
-  }
-  const childOutputDir = path.join(result.record.command.cwd, "output");
-  const childPath = path.resolve(structure.path);
-  if (!isWithinRoot(path.resolve(childOutputDir), childPath)) {
-    throw workflowError(
-      "WORKFLOW_MODEL_OUTPUT_INVALID",
-      `Boltz structure output is outside the child run's output directory: ${structure.path}.`,
-      "Re-run Boltz; the output path must stay inside its managed run.",
-    );
-  }
-  const sha256 = await sha256File(childPath);
-  if (sha256 !== structure.sha256) {
-    throw workflowError(
-      "WORKFLOW_MODEL_OUTPUT_INVALID",
-      `Boltz structure output hash does not match its run record: ${structure.path}.`,
-      "Re-run Boltz; the child output is damaged.",
-    );
-  }
-
-  const output = await stageFile(
-    runDir,
-    attemptDir,
-    "structure",
-    "protein_structure",
-    "mmcif",
-    childPath,
-    ".cif",
-  );
-  return {
-    outputs: { structure: output },
-    childRunId: result.record.id,
-    fingerprints: {
-      installationFingerprint: result.record.installationFingerprint,
-      manifestSha256: result.record.manifestSha256,
-    },
-  };
-}
-
 function latestStatusByStep(store: WorkflowStore, runId: string, stepIds: readonly string[]): Map<string, WorkflowAttemptRecord> {
   const latest = new Map<string, WorkflowAttemptRecord>();
   for (const stepId of stepIds) {
@@ -919,11 +819,12 @@ export async function executeWorkflowRun(
         outputsByStep.set(step.id, outputs);
         continue;
       }
+      const policies = getWorkflowExecutionPolicies(step.uses);
       if (previous?.status === "running") {
-        if (step.uses === "moldesk/boltz@1") {
+        if (policies.recovery.interruptedAttempt === "block") {
           throw workflowError(
             "WORKFLOW_MODEL_ATTEMPT_UNRESOLVED",
-            `Step "${step.id}" has an unresolved in-flight Boltz attempt (child run may still be live).`,
+            `Step "${step.id}" has an unresolved in-flight model attempt (child run may still be live).`,
             `Inspect \`moldesk workflow status ${runId}\` and the child run logs before retrying.`,
           );
         }
@@ -945,7 +846,7 @@ export async function executeWorkflowRun(
       const attemptDir = path.join(runDir, "steps", step.id, `attempt-${attemptNumber}`);
       fs.mkdirSync(attemptDir, { recursive: true });
 
-      const isCacheable = planRecord.cacheEnabled && step.uses !== "moldesk/boltz@1";
+      const isCacheable = planRecord.cacheEnabled && policies.cache.mode === "content-addressed";
       const cacheKey = isCacheable ? cacheKeyFor(step, bindings) : undefined;
 
       const attempt: WorkflowAttemptRecord = reusePending
@@ -1026,16 +927,19 @@ export async function executeWorkflowRun(
           result = await executeImport(runDir, step, attemptDir, bindings, controller.signal);
         } else if (step.uses === "moldesk/structure-analysis@1") {
           result = await executeAnalysis(runDir, attemptDir, bindings, controller.signal);
+        } else if (model && getWorkflowOperation(step.uses)?.requirements.model === model.name) {
+          result = await executeWorkflowModelStep(
+            { step, requirement: model, runDir, attemptDir, bindings },
+            { ...options, paths, signal: controller.signal },
+            (childRunId) => {
+              store.recordChildRun(attempt.attemptId, childRunId, owner.id);
+            },
+          );
         } else {
-          result = await executeBoltz(
-            paths,
-            runDir,
-            step,
-            attemptDir,
-            bindings,
-            options,
-            controller.signal,
-            (childRunId) => store.recordChildRun(attempt.attemptId, childRunId, owner.id),
+          throw workflowError(
+            "WORKFLOW_OPERATION_UNKNOWN",
+            `Step "${step.id}" uses "${step.uses}", which has no execution path.`,
+            "Use a supported workflow operation.",
           );
         }
         if (controller.signal.aborted || store.isCancelRequested(runId)) {

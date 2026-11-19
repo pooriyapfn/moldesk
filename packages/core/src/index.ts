@@ -112,7 +112,16 @@ export { createRunpodCloudDeps } from "./cloud/deps.js";
 export type { RunpodDepsOptions } from "./cloud/deps.js";
 export { resolveWorkerBundle } from "./cloud/worker-release.js";
 export { runModel } from "./run.js";
-export type { RunArtifact, RunCompute, RunModelOptions, RunModelResult, RunRecord, RunWarning } from "./run.js";
+export type {
+  RunArtifact,
+  RunCompute,
+  RunInputIdentity,
+  RunModelInstallationIdentity,
+  RunModelOptions,
+  RunModelResult,
+  RunRecord,
+  RunWarning,
+} from "./run.js";
 
 export { openInBrowser } from "@moldesk/runtime";
 export type { OpenResult } from "@moldesk/runtime";
@@ -303,16 +312,20 @@ export {
   getOperationContract,
   operationContractCatalog,
   operationContractFingerprint,
+  runModelOperation,
   validateOperationContract,
 } from "./operations/index.js";
 export type {
   CreateOperationRegistryOptions,
+  ModelOperationArtifact,
   ModelOperationContract,
+  ModelOperationInput,
   ModelOperationMetadata,
   ModelOperationOutputMetadata,
   OperationCompanionContract,
   OperationContract,
   OperationContractBase,
+  OperationFileIdentity,
   OperationFileSemantic,
   OperationInputContract,
   OperationJsonValue,
@@ -321,5 +334,9 @@ export type {
   OperationPolicies,
   OperationRegistry,
   OperationValueDescriptor,
+  ResolvedModelOutputGroup,
+  RunModelOperationDeps,
+  RunModelOperationOptions,
+  RunModelOperationResult,
   ToolOperationContract,
 } from "./operations/index.js";

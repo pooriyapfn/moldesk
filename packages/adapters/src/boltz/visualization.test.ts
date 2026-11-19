@@ -57,4 +57,20 @@ describe("describeBoltzVisualization", () => {
     const stray: CollectedOutput = { id: "structures", path: path.join(dir("a"), "ccd.cif") };
     expect(describeBoltzVisualization("/in/job.yaml", [stray])).toBeUndefined();
   });
+
+  it("reuses the shared grouping: leading-zero stems, underscores in record IDs and shared affinity", () => {
+    const zero: CollectedOutput = { id: "structures", path: path.join(dir("a_model_x"), "a_model_x_model_01.cif") };
+    const zeroConf: CollectedOutput = { id: "confidence", path: path.join(dir("a_model_x"), "confidence_a_model_x_model_01.json") };
+    const d = describeBoltzVisualization("/in/job.yaml", [zero, zeroConf, cif("a", 0), cif("a", 1), aff("a")])!;
+    const tables = d.panels.filter((p) => p.kind === "table").map((p) => p.kind === "table" && p.title);
+    expect(tables).toContain("Confidence — a_model_x — Prediction 1");
+    expect(tables.filter((t) => t === "Affinity — a")).toHaveLength(1);
+    validateDescription(d);
+  });
+
+  it("stays tolerant of missing confidence, PAE and PLDDT", () => {
+    const d = describeBoltzVisualization("/in/job.yaml", [cif("a", 0)])!;
+    expect(d.scenes).toHaveLength(1);
+    expect(d.panels.filter((p) => p.kind === "table")).toEqual([]);
+  });
 });

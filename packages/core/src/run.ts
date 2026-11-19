@@ -12,6 +12,7 @@ import {
 } from "@moldesk/runtime";
 import type { CloudRunDeps, CloudRunOptions } from "./cloud/run.js";
 import { MoldeskError } from "./errors.js";
+import { digest } from "./hash.js";
 import { listInstalledModels } from "./install-state.js";
 import { allocateRunDirectory, collectRunOutputs, createRunSnapshot, finalizeRun, prepareRunParams, toErrorInfo, writeRunRecord } from "./run-lifecycle.js";
 import type { RunArtifact, RunWarning } from "./run-report.js";
@@ -25,6 +26,20 @@ import type { RunArtifact, RunWarning } from "./run-report.js";
  * finalized `run.json`, never a rejection. The CLI distinguishes the two by
  * catch (usage error, mapped via `MoldeskError.code`) vs. `result.status`.
  */
+/** Identity the copied primary input must have; checked against the snapshot actually consumed. */
+export interface RunInputIdentity {
+  readonly sha256: string;
+  readonly sizeBytes: number;
+}
+
+/** The ready local installation a caller approved. Compared before a run directory is allocated. */
+export interface RunModelInstallationIdentity {
+  readonly installationId: string;
+  readonly manifestSha256: string;
+  readonly runtimeFingerprint: string;
+  readonly environmentFingerprint: string;
+}
+
 export interface RunModelOptions {
   paths?: MoldeskPaths;
   runtime?: RuntimeKind;
@@ -51,6 +66,14 @@ export interface RunModelOptions {
   /** Injected for tests; defaults to the production Runpod wiring. */
   cloudDeps?: CloudRunDeps;
   onProgress?: (event: { stage: string; message?: string }) => void;
+  /**
+   * Local runs only. The copied primary input must match; a mismatch finalizes the allocated child
+   * as failed with `RUN_INPUT_CHANGED` before any command or provider work. Companion files are not
+   * covered by this expectation.
+   */
+  expectedInput?: RunInputIdentity;
+  /** Local runs only. A mismatch with the selected installation rejects with `RUN_INSTALLATION_CHANGED` before allocation. */
+  expectedInstallation?: RunModelInstallationIdentity;
 }
 
 export interface RunRecord {
@@ -129,6 +152,67 @@ function runFailure(code: string, message: string, remediation: string, details?
   return new MoldeskError({ code, message, remediation, details });
 }
 
+const SHA256_PATTERN = /^[0-9a-f]{64}$/;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function invalidExpectation(message: string): MoldeskError {
+  return runFailure("INVALID_RUN_EXPECTATION", message, "Pass the exact identity of the verified input or approved installation.");
+}
+
+/** Copies expectation primitives synchronously so later mutation by the caller cannot change them. */
+function captureExpectations(options: RunModelOptions): {
+  expectedInput?: RunInputIdentity;
+  expectedInstallation?: RunModelInstallationIdentity;
+} {
+  const out: { expectedInput?: RunInputIdentity; expectedInstallation?: RunModelInstallationIdentity } = {};
+  const input: unknown = options.expectedInput;
+  if (input !== undefined) {
+    if (!isPlainRecord(input) || Object.keys(input).sort().join() !== "sha256,sizeBytes") {
+      throw invalidExpectation("expectedInput must contain exactly sha256 and sizeBytes.");
+    }
+    const { sha256, sizeBytes } = input;
+    if (typeof sha256 !== "string" || !SHA256_PATTERN.test(sha256)) {
+      throw invalidExpectation("expectedInput.sha256 must be a lowercase 64-character hex digest.");
+    }
+    if (typeof sizeBytes !== "number" || !Number.isSafeInteger(sizeBytes) || sizeBytes <= 0) {
+      throw invalidExpectation("expectedInput.sizeBytes must be a positive safe integer.");
+    }
+    out.expectedInput = { sha256, sizeBytes };
+  }
+  const installation: unknown = options.expectedInstallation;
+  if (installation !== undefined) {
+    if (
+      !isPlainRecord(installation) ||
+      Object.keys(installation).sort().join() !== "environmentFingerprint,installationId,manifestSha256,runtimeFingerprint"
+    ) {
+      throw invalidExpectation(
+        "expectedInstallation must contain exactly installationId, manifestSha256, runtimeFingerprint and environmentFingerprint.",
+      );
+    }
+    const { installationId, manifestSha256, runtimeFingerprint, environmentFingerprint } = installation;
+    for (const [name, value] of Object.entries({ installationId, runtimeFingerprint, environmentFingerprint })) {
+      if (typeof value !== "string" || value.length === 0) {
+        throw invalidExpectation(`expectedInstallation.${name} must be a nonempty string.`);
+      }
+    }
+    if (typeof manifestSha256 !== "string" || !SHA256_PATTERN.test(manifestSha256)) {
+      throw invalidExpectation("expectedInstallation.manifestSha256 must be a lowercase 64-character hex digest.");
+    }
+    out.expectedInstallation = {
+      installationId: installationId as string,
+      manifestSha256,
+      runtimeFingerprint: runtimeFingerprint as string,
+      environmentFingerprint: environmentFingerprint as string,
+    };
+  }
+  return out;
+}
+
 export async function runModel(
   modelName: string,
   inputPath: string,
@@ -138,6 +222,13 @@ export async function runModel(
 
   // --- Remote execution is dispatched before any local installation lookup: it never needs one. ---
   if (options.compute === "runpod") {
+    if (options.expectedInput !== undefined || options.expectedInstallation !== undefined) {
+      throw runFailure(
+        "RUN_EXPECTATION_UNSUPPORTED",
+        "Input and installation expectations are supported only for local runs.",
+        "Remove the expectation, or run locally.",
+      );
+    }
     if (!options.cloud) {
       throw runFailure("CLOUD_OPTIONS_REQUIRED", "Cloud execution needs an approved quote.", "Pass --cache-policy, --max-budget and --max-lifetime and approve the quote.");
     }
@@ -165,6 +256,9 @@ export async function runModel(
   if (options.cloud || options.cloudDeps) {
     throw runFailure("CLOUD_OPTIONS_WITHOUT_CLOUD", "Cloud options were given for a local run.", "Add --compute runpod, or remove the cloud options.");
   }
+
+  // Captured and validated before any await or allocation.
+  const expectations = captureExpectations(options);
 
   // --- Step 1: load and validate manifest. No run directory yet: a failure here rejects. ---
   const manifest = listAvailableModels().find((entry) => entry.name === modelName);
@@ -200,6 +294,22 @@ export async function runModel(
     );
   }
 
+  if (expectations.expectedInstallation) {
+    const expected = expectations.expectedInstallation;
+    if (
+      installed.installationId !== expected.installationId ||
+      digest(manifest) !== expected.manifestSha256 ||
+      installed.runtime.fingerprint !== expected.runtimeFingerprint ||
+      installed.environmentFingerprint !== expected.environmentFingerprint
+    ) {
+      throw runFailure(
+        "RUN_INSTALLATION_CHANGED",
+        `The installed ${modelName} environment differs from the approved installation.`,
+        "Plan and approve the work again against the current installation.",
+      );
+    }
+  }
+
   // --- Step 3: validate input and params. Still no run directory: failures here reject. ---
   const adapter = getAdapter(modelName);
   if (!adapter) {
@@ -225,10 +335,10 @@ export async function runModel(
     suppliedParams: options.params ?? {},
     effectiveParams,
     signal: options.signal,
+    expectedInput: expectations.expectedInput,
   });
   if (!snapshot.ok) return { status: snapshot.record.status as RunModelResult["status"], record: snapshot.record };
   const { record, startedAt, storedInputPath, companionInputs } = snapshot;
-  options.onRunCreated?.(record.id);
 
   const runContext: RunContext = {
     manifestName: manifest.name,
@@ -242,9 +352,18 @@ export async function runModel(
     ...(companionInputs.length > 0 ? { companionInputs } : {}),
   };
 
+  const cancelled = (): MoldeskError =>
+    runFailure("RUN_CANCELLED", "Run was cancelled.", "Start a new run when ready.");
+
   try {
+    // The caller (e.g. a workflow journal) links the child before any command or provider work. A throw
+    // here is finalized below like any other failure, so the record never stays "preparing".
+    options.onRunCreated?.(record.id);
+    if (options.signal?.aborted) throw cancelled();
+
     // --- Step 7: build the structured command. ---
     const commandSpec = await adapter.command(runContext);
+    if (options.signal?.aborted) throw cancelled();
     record.command = {
       executable: commandSpec.executable,
       args: commandSpec.args,

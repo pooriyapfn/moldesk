@@ -4,11 +4,14 @@ Operation contracts are **versioned, serializable metadata** that describe what 
 and produces. They are the shared description that later workflow planning, a generic runner and
 tool integrations will consume.
 
-> **Metadata, not execution.** This layer contains no executor and does not make anything newly
-> runnable. Nine shared descriptors exist today, while the workflow engine still executes only its
-> three legacy operations (`moldesk/import-structure@1`, `moldesk/structure-analysis@1`,
-> `moldesk/boltz@1`). The two catalogs are intentionally separate until the workflow migration
-> (architecture step 3). Workflow YAML does **not** accept the native model IDs below.
+> **Metadata, not execution.** The descriptors contain no executor. Nine shared descriptors exist
+> today. The generic native runner (`runModelOperation`, see
+> [generic-model-runner.md](generic-model-runner.md)) can run any native model contract from core, and
+> the workflow executor now reads each operation's shared **policies** (cache mode and interrupted
+> attempt handling). The workflow engine itself still has its own three-operation catalog
+> (`moldesk/import-structure@1`, `moldesk/structure-analysis@1`, `moldesk/boltz@1`), which stays
+> separate until the workflow migration (architecture step 3). Workflow YAML does **not** accept the
+> native model IDs below.
 
 ## IDs and versions
 
@@ -73,12 +76,36 @@ See `packages/adapters/src/operation-contract.ts`. A contract is a `ModelOperati
   ProteinMPNN). `scope` is always `declared-only`; `none` does *not* claim an arbitrary Boltz YAML is
   hermetic or that files it references are already snapshotted. Later integrations must snapshot and
   SHA-256 the primary input and every declared companion.
-- **Policies** are declarations for later executor integration; nothing consumes them yet. Models:
+- **Policies** are declarations. The workflow executor now consumes the cache mode and the
+  interrupted-attempt behavior for its steps (model steps resolve their model's native contract, CPU
+  steps their tool descriptor, with no name-based fallback); planning, validation and discovery do
+  not read them yet. Models:
   caching disabled, interrupted attempts `block` (an unresolved attempt may still have a live child),
   completed outputs `verify-before-reuse`, manual retry, signal-propagating cancellation,
   managed-output-directory confinement, `sha256-and-size` integrity, integration-owned
   associations (no generic pairing algorithm exists). The two CPU tools are content-addressed with
   restartable interrupted attempts.
+
+## Executable integrations are separate from metadata
+
+Descriptors never hold callbacks. Executable, adapter-owned hooks live in an optional
+`ModelAdapterDefinition.operationRuntime` (`packages/adapters/src/operation-runtime.ts`), which
+`validateAdapterCatalog` checks without invoking anything and which is never part of a contract or
+its fingerprint:
+
+- `presets`: compatibility integrations such as the legacy workflow operation `moldesk/boltz@1`
+  (inline inputs, fixed string parameters, one projection per workflow output, and a pure
+  `prepareInput` that returns a basename and text). A preset does **not** create a shared descriptor
+  or make its ID valid in workflow YAML.
+- `describeOutputGroups`: adapter-owned scientific associations over exact collected references
+  (for Boltz, structure ↔ confidence/PAE/PLDDT and record-level affinity).
+
+Native execution needs neither: a model with no `operationRuntime` still runs through the generic
+runner with all its collections and no groups.
+
+Boltz's `<recordId>_model_<index>.cif` index is a model identifier, not a confidence rank. The
+association code names it `predictionIndex`; the long-standing public analysis/binder selector name
+`predictionRank` is kept for compatibility and means the same index.
 
 ## Immutability
 

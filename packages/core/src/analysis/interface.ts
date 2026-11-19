@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { boltzPredictionSidecarPath, parseBoltzPredictionPath } from "@moldesk/adapters";
 import { getMoldeskPaths, runCommand, type MoldeskPaths, type RunOptions, type RunResult } from "@moldesk/runtime";
 import { MoldeskError } from "../errors.js";
 import type { RunRecord } from "../run.js";
@@ -44,18 +45,18 @@ export async function scoreProteinInterface(options: InterfaceScoreOptions): Pro
   if (options.outputPath && fs.existsSync(options.outputPath)) fail("OUTPUT_EXISTS", `File exists: ${options.outputPath}`);
   const tool = await requireIpsae(options.paths);
   const structure = await hashArtifact(options.structure, 32 * 1024 ** 2);
-  const stem = path.basename(structure.path, path.extname(structure.path));
-  if (!/^(.*)_model_\d+$/.test(stem)) artifactMismatch("Expected a Boltz prediction filename ending _model_<rank>.cif.");
-  const sidecar = async (file: string, prefix: string, ext: string, cap: number) => {
-    if (path.dirname(path.resolve(file)) !== path.dirname(structure.path) || path.basename(file) !== `${prefix}_${stem}${ext}`) artifactMismatch(`${prefix} must be the exact sidecar of ${structure.path}.`);
+  const identity = parseBoltzPredictionPath(structure.path);
+  if (!identity) artifactMismatch("Expected a Boltz prediction filename ending _model_<rank>.cif.");
+  const sidecar = async (file: string, role: "pae" | "confidence" | "plddt", cap: number) => {
+    if (path.resolve(file) !== path.resolve(boltzPredictionSidecarPath(identity, role))) artifactMismatch(`${role} must be the exact sidecar of ${structure.path}.`);
     return hashArtifact(file, cap);
   };
-  const inputs = { structure, pae: await sidecar(options.pae, "pae", ".npz", 34 * 1024 ** 2),
-    confidence: await sidecar(options.confidence, "confidence", ".json", 1024 ** 2),
-    ...(options.plddt ? { plddt: await sidecar(options.plddt, "plddt", ".npz", 34 * 1024 ** 2) } : {}) };
+  const inputs = { structure, pae: await sidecar(options.pae, "pae", 34 * 1024 ** 2),
+    confidence: await sidecar(options.confidence, "confidence", 1024 ** 2),
+    ...(options.plddt ? { plddt: await sidecar(options.plddt, "plddt", 34 * 1024 ** 2) } : {}) };
   if (options.runRecord) {
-    const suffix = /^(.*)_model_(\d+)$/.exec(stem)!;
-    const recorded = await resolveBoltzPredictionArtifacts(options.runRecord, { recordId: suffix[1], predictionRank: Number(suffix[2]) });
+    // `predictionRank` is the legacy selector name for the Boltz model index.
+    const recorded = await resolveBoltzPredictionArtifacts(options.runRecord, { recordId: identity.recordId, predictionRank: identity.predictionIndex });
     for (const [key, file] of Object.entries(inputs)) {
       const expected = recorded[key as "structure" | "pae" | "confidence" | "plddt"];
       if (!expected || expected.sha256 !== file.sha256 || expected.sizeBytes !== file.sizeBytes) artifactMismatch(`Selected ${key} differs from its run record.`);
