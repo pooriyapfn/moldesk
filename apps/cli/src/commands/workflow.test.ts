@@ -108,8 +108,9 @@ describe("moldesk workflow schema", () => {
     state.workflowJsonSchema.mockReturnValue({ $schema: "http://json-schema.org/draft-07/schema#" });
     await run("schema", "--json");
     const output = singleJson() as Record<string, unknown>;
-    expect(Object.keys(output).sort()).toEqual(["operations", "schema"]);
+    expect(Object.keys(output).sort()).toEqual(["operations", "schema", "schemas"]);
     expect(output["schema"]).toEqual({ $schema: "http://json-schema.org/draft-07/schema#" });
+    expect(Object.keys(output["schemas"] as object).sort()).toEqual(["moldesk.ai/v1alpha1", "moldesk.ai/v1alpha2"]);
     expect(Array.isArray(output["operations"])).toBe(true);
     expect(process.exitCode).toBeUndefined();
   });

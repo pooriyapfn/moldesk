@@ -1,0 +1,28 @@
+# Native ProteinMPNN design: a protein backbone in, a collection of designed sequences out.
+# Uses the contract-native language version; the older examples keep moldesk.ai/v1alpha1.
+# Outputs follow the operation contract: `sequences` is a collection of FASTA files. Collections
+# are not bound to a scalar input here, so there is no downstream step.
+apiVersion: moldesk.ai/v1alpha2
+kind: Workflow
+metadata:
+  name: proteinmpnn-native
+  version: 0.1.0
+spec:
+  inputs:
+    backbone:
+      value:
+        kind: file
+        semantic: structure
+        formats: [.pdb]
+  execution:
+    backend: local
+    cache: true
+    max_parallel: 1
+  steps:
+    - id: design
+      uses: moldesk/model/proteinmpnn@1
+      with:
+        input: ${inputs.backbone}
+      parameters:
+        num_seq_per_target: "4"
+        sampling_temp: "0.1"

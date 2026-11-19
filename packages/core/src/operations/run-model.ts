@@ -5,6 +5,7 @@
  * naming belong to adapters; path/hash/confinement checks belong here.
  */
 import path from "node:path";
+import { isWithinRoot } from "@moldesk/runtime";
 import { getAdapter, validateOperationPlainData } from "@moldesk/adapters";
 import type {
   CollectedOutput,
@@ -15,7 +16,13 @@ import type {
 import { OPERATION_DANGEROUS_KEYS, OPERATION_SAFE_IDENTIFIER, isOperationPlainObject } from "@moldesk/adapters";
 import { getMoldeskPaths, runDir, type MoldeskPaths, type RuntimeProvider } from "@moldesk/runtime";
 import { MoldeskError } from "../errors.js";
-import { runModel, type RunModelInstallationIdentity, type RunModelResult, type RunRecord } from "../run.js";
+import {
+  runModel,
+  type RunCompanionExpectation,
+  type RunModelInstallationIdentity,
+  type RunModelResult,
+  type RunRecord,
+} from "../run.js";
 import {
   readOperationArtifact,
   verifyOperationArtifact,
@@ -52,6 +59,12 @@ export interface RunModelOperationOptions {
   paths?: MoldeskPaths;
   params?: Record<string, string>;
   expectedInstallation?: RunModelInstallationIdentity;
+  /**
+   * Frozen companion set bound to this run. Omission keeps ordinary discovery (direct callers);
+   * workflows always pass a concrete set, including `[]`. Each file must live under the input's own
+   * managed root; the child's recorded companions are re-verified before any output is accepted.
+   */
+  companionInputs?: readonly RunCompanionExpectation[];
   signal?: AbortSignal;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => void;
   runtimeProvider?: RuntimeProvider;
@@ -187,6 +200,32 @@ export async function runModelOperation(
   }
   const expectedInstallation = options.expectedInstallation ? { ...options.expectedInstallation } : undefined;
   const paths = options.paths ?? getMoldeskPaths();
+  let companions: RunCompanionExpectation[] | undefined;
+  if (options.companionInputs !== undefined) {
+    if (!Array.isArray(options.companionInputs)) throw invalidInput("companionInputs must be an array.");
+    companions = options.companionInputs.map((entry, index) => {
+      if (typeof entry !== "object" || entry === null) throw invalidInput(`companionInputs[${index}] must be an object.`);
+      const copy = { ...entry };
+      if (typeof copy.path !== "string" || typeof copy.root !== "string" || !path.isAbsolute(copy.path) || !path.isAbsolute(copy.root)) {
+        throw invalidInput(`companionInputs[${index}] needs absolute path and root.`);
+      }
+      // Companions live inside the same managed input package as the primary job.
+      if (path.resolve(copy.root) !== path.resolve(input.root) || !isWithinRoot(path.resolve(input.root), path.resolve(copy.path))) {
+        throw invalidInput(`companionInputs[${index}] is outside the input's managed root.`);
+      }
+      return copy;
+    });
+    const adapterRefs = (await adapter.resolveCompanionInputs?.(submitted.path)) ?? [];
+    const declaredIds = adapterRefs.map((ref) => ref.id).sort(compareStrings).join(",");
+    const expectedIds = companions.map((entry) => entry.id).sort(compareStrings).join(",");
+    if (declaredIds !== expectedIds) {
+      throw operationError(
+        "OPERATION_INPUT_CHANGED",
+        "The model input's declared companions differ from the approved set.",
+        "Plan and approve the workflow again.",
+      );
+    }
+  }
 
   // 8. The child-run callback: validated, remembered, called synchronously, never swallowed.
   let childRunId: string | undefined;
@@ -235,6 +274,7 @@ export async function runModelOperation(
       compute: "local",
       params: suppliedParams,
       expectedInput: { sha256: submitted.sha256, sizeBytes: submitted.sizeBytes },
+      ...(companions ? { expectedCompanionInputs: companions } : {}),
       ...(expectedInstallation ? { expectedInstallation } : {}),
       signal,
       onLog: options.onLog,
@@ -246,6 +286,9 @@ export async function runModelOperation(
     // A failed callback is propagated unchanged (including `throw undefined`); otherwise the
     // pre-allocation rejection keeps its original code.
     if (callbackFailed) throw callbackError;
+    if (error instanceof MoldeskError && error.code === "RUN_COMPANION_INPUT_CHANGED") {
+      throw operationError("OPERATION_INPUT_CHANGED", error.message, "Plan and approve the workflow again.");
+    }
     throw error;
   }
   if (callbackFailed) throw callbackError;
@@ -275,6 +318,14 @@ export async function runModelOperation(
 
   // 12. Terminal outcomes.
   if (record.status === "cancelled" || signal?.aborted) throw cancelledError(childId);
+  if (record.status === "failed" && record.error?.code === "RUN_COMPANION_INPUT_CHANGED") {
+    throw operationError(
+      "OPERATION_INPUT_CHANGED",
+      `${record.error.message} (child run ${childId})`,
+      "Plan and approve the workflow again.",
+      { childRunId: childId },
+    );
+  }
   if (record.status === "failed") {
     throw operationError(
       "OPERATION_MODEL_FAILED",
@@ -329,6 +380,31 @@ export async function runModelOperation(
     }
     if (storedIdentity.sha256 !== submitted.sha256 || storedIdentity.sizeBytes !== submitted.sizeBytes) {
       throw childInvalid("The stored primary input does not match the submitted identity.");
+    }
+    if (companions) {
+      const stagedEntries = record.input.filter((entry) => entry?.role !== undefined && entry.role !== "job");
+      const recordedIds = stagedEntries.map((entry) => entry.role as string).sort(compareStrings);
+      if (new Set(recordedIds).size !== recordedIds.length || recordedIds.join(",") !== companions.map((c) => c.id).sort(compareStrings).join(",")) {
+        throw childInvalid("The child record's companion inputs differ from the approved set.");
+      }
+      for (const expected of companions) {
+        const entry = stagedEntries.find((candidate) => candidate.role === expected.id)!;
+        if (typeof entry.storedPath !== "string" || entry.sha256 !== expected.sha256) {
+          throw childInvalid(`The child record's companion "${expected.id}" differs from the approved identity.`);
+        }
+        let identity: OperationFileIdentity;
+        try {
+          identity = await readOperationArtifact(path.resolve(entry.storedPath), { root: inputDir, signal });
+        } catch (error) {
+          if (error instanceof MoldeskError && error.code === "OPERATION_ARTIFACT_INVALID") {
+            throw childInvalid(`The stored companion "${expected.id}" is not a confined regular file: ${error.message}`);
+          }
+          throw error;
+        }
+        if (identity.sha256 !== expected.sha256 || identity.sizeBytes !== expected.sizeBytes) {
+          throw childInvalid(`The stored companion "${expected.id}" does not match the approved identity.`);
+        }
+      }
     }
     if (expectedInstallation) {
       if (record.manifestSha256 !== expectedInstallation.manifestSha256 || record.installationFingerprint !== expectedInstallation.runtimeFingerprint) {

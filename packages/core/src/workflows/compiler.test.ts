@@ -311,9 +311,9 @@ describe("diagnostic positions", () => {
     expect(diagnostic.line).toBe(lineOf(source, "needs: [analyze]"));
   });
 
-  it("positions planning diagnostics that name a workflow field", () => {
+  it("positions planning diagnostics that name a workflow field", async () => {
     const source = example("boltz-analysis.yaml");
-    const result = planWorkflow(source, { inputs: { sequence: SEQUENCE }, paths: testPaths() });
+    const result = await planWorkflow(source, { inputs: { sequence: SEQUENCE }, paths: testPaths() });
     expect(result.diagnostics).toContainEqual(
       expect.objectContaining({
         code: "WORKFLOW_MODEL_NOT_INSTALLED",
@@ -324,8 +324,8 @@ describe("diagnostic positions", () => {
 });
 
 describe("planning", () => {
-  it("plans the CPU example in an empty home", () => {
-    const result = planWorkflow(example("structure-analysis.yaml"), {
+  it("plans the CPU example in an empty home", async () => {
+    const result = await planWorkflow(example("structure-analysis.yaml"), {
       inputs: { structure: FIXTURE },
       paths: testPaths(),
     });
@@ -350,13 +350,13 @@ describe("planning", () => {
     ]);
   });
 
-  it("rejects missing and extra input values", () => {
+  it("rejects missing and extra input values", async () => {
     const paths = testPaths();
-    const missing = planWorkflow(example("structure-analysis.yaml"), { inputs: {}, paths });
+    const missing = await planWorkflow(example("structure-analysis.yaml"), { inputs: {}, paths });
     expect(missing.valid).toBe(false);
     expect(missing.diagnostics).toContainEqual(expect.objectContaining({ code: "WORKFLOW_MISSING_INPUT", path: "inputs.structure" }));
 
-    const extra = planWorkflow(example("structure-analysis.yaml"), {
+    const extra = await planWorkflow(example("structure-analysis.yaml"), {
       inputs: { structure: FIXTURE, nope: "x" },
       paths,
     });
@@ -364,9 +364,9 @@ describe("planning", () => {
     expect(extra.diagnostics).toContainEqual(expect.objectContaining({ code: "WORKFLOW_UNKNOWN_INPUT", path: "inputs.nope" }));
   });
 
-  it("reports a missing Boltz installation without installing anything", () => {
+  it("reports a missing Boltz installation without installing anything", async () => {
     const paths = testPaths();
-    const result = planWorkflow(example("boltz-analysis.yaml"), { inputs: { sequence: SEQUENCE }, paths });
+    const result = await planWorkflow(example("boltz-analysis.yaml"), { inputs: { sequence: SEQUENCE }, paths });
     expect(result.plan).toBeUndefined();
     expect(result.diagnostics).toContainEqual(
       expect.objectContaining({ code: "WORKFLOW_MODEL_NOT_INSTALLED", path: "spec.steps[0].uses" }),
@@ -374,15 +374,15 @@ describe("planning", () => {
     expect(fs.existsSync(paths.models)).toBe(false);
   });
 
-  it("hashes accepted raw bytes exactly and rejects malformed UTF-8 before planning", () => {
+  it("hashes accepted raw bytes exactly and rejects malformed UTF-8 before planning", async () => {
     const suffix = Buffer.from("\n# café ☃\n", "utf8");
     const bytes = Buffer.concat([fs.readFileSync(path.join(EXAMPLES, "structure-analysis.yaml")), suffix]);
-    const result = planWorkflow(bytes, { inputs: { structure: FIXTURE }, paths: testPaths() });
+    const result = await planWorkflow(bytes, { inputs: { structure: FIXTURE }, paths: testPaths() });
     expect(result.diagnostics).toEqual([]);
     expect(result.plan!.workflowSha256).toBe(createHash("sha256").update(bytes).digest("hex"));
 
     const malformed = Buffer.concat([bytes, Buffer.from([0xff, 0x0a])]);
-    const rejected = planWorkflow(malformed, { inputs: { structure: FIXTURE }, paths: testPaths() });
+    const rejected = await planWorkflow(malformed, { inputs: { structure: FIXTURE }, paths: testPaths() });
     expect(rejected.valid).toBe(false);
     expect(rejected.plan).toBeUndefined();
     expect(rejected.diagnostics).toContainEqual(
@@ -393,20 +393,20 @@ describe("planning", () => {
     );
   });
 
-  it("never launches a process or writes run records while validating and planning", () => {
+  it("never launches a process or writes run records while validating and planning", async () => {
     const paths = testPaths();
     installFakeBoltz(paths, `python-${"a".repeat(64)}`);
     expect(validateWorkflow(example("boltz-analysis.yaml")).valid).toBe(true);
-    expect(planWorkflow(example("boltz-analysis.yaml"), { inputs: { sequence: SEQUENCE }, paths }).valid).toBe(true);
-    expect(planWorkflow(example("structure-analysis.yaml"), { inputs: { structure: FIXTURE }, paths }).valid).toBe(true);
+    expect((await planWorkflow(example("boltz-analysis.yaml"), { inputs: { sequence: SEQUENCE }, paths })).valid).toBe(true);
+    expect((await planWorkflow(example("structure-analysis.yaml"), { inputs: { structure: FIXTURE }, paths })).valid).toBe(true);
     expect(launchCount()).toBe(0);
     expect(fs.existsSync(paths.runs)).toBe(false);
   });
 
-  it("records the installed model receipt for a Boltz plan", () => {
+  it("records the installed model receipt for a Boltz plan", async () => {
     const paths = testPaths();
     installFakeBoltz(paths, `python-${"a".repeat(64)}`);
-    const result = planWorkflow(example("boltz-analysis.yaml"), { inputs: { sequence: SEQUENCE }, paths });
+    const result = await planWorkflow(example("boltz-analysis.yaml"), { inputs: { sequence: SEQUENCE }, paths });
     expect(result.valid).toBe(true);
     const requirement = result.plan!.requirements.find((entry) => entry.stepId === "predict");
     expect(requirement?.model).toMatchObject({
@@ -419,12 +419,12 @@ describe("planning", () => {
 });
 
 describe("file access", () => {
-  it("resolves CLI-relative paths, including paths with spaces", () => {
+  it("resolves CLI-relative paths, including paths with spaces", async () => {
     const cwd = tempDir();
     const directory = path.join(cwd, "dir with space");
     fs.mkdirSync(directory);
     fs.copyFileSync(FIXTURE, path.join(directory, "1CRN.pdb"));
-    const result = planWorkflow(example("structure-analysis.yaml"), {
+    const result = await planWorkflow(example("structure-analysis.yaml"), {
       inputs: { structure: "dir with space/1CRN.pdb" },
       cwd,
       paths: testPaths(),
@@ -433,14 +433,14 @@ describe("file access", () => {
     expect(result.plan!.inputs["structure"]!.value).toBe(path.join(directory, "1CRN.pdb"));
   });
 
-  it("rejects relative and absolute paths outside an enforced workspace root", () => {
+  it("rejects relative and absolute paths outside an enforced workspace root", async () => {
     const parent = tempDir();
     const root = path.join(parent, "workspace");
     fs.mkdirSync(root);
     const outside = path.join(parent, "outside.pdb");
     fs.copyFileSync(FIXTURE, outside);
 
-    const relative = planWorkflow(example("structure-analysis.yaml"), {
+    const relative = await planWorkflow(example("structure-analysis.yaml"), {
       inputs: { structure: "../outside.pdb" },
       workspaceRoot: root,
       paths: testPaths(),
@@ -449,7 +449,7 @@ describe("file access", () => {
       expect.objectContaining({ code: "WORKFLOW_INPUT_OUTSIDE_WORKSPACE", path: "inputs.structure" }),
     );
 
-    const absolute = planWorkflow(example("structure-analysis.yaml"), {
+    const absolute = await planWorkflow(example("structure-analysis.yaml"), {
       inputs: { structure: outside },
       workspaceRoot: root,
       paths: testPaths(),
@@ -459,7 +459,7 @@ describe("file access", () => {
     );
   });
 
-  it("rejects a symlink that escapes the workspace root", () => {
+  it("rejects a symlink that escapes the workspace root", async () => {
     const parent = tempDir();
     const root = path.join(parent, "workspace");
     fs.mkdirSync(root);
@@ -467,7 +467,7 @@ describe("file access", () => {
     fs.copyFileSync(FIXTURE, outside);
     fs.symlinkSync(outside, path.join(root, "link.pdb"));
 
-    const result = planWorkflow(example("structure-analysis.yaml"), {
+    const result = await planWorkflow(example("structure-analysis.yaml"), {
       inputs: { structure: "link.pdb" },
       workspaceRoot: root,
       paths: testPaths(),
@@ -477,10 +477,10 @@ describe("file access", () => {
     );
   });
 
-  it("rejects directories, unsupported formats, and oversized inputs", () => {
+  it("rejects directories, unsupported formats, and oversized inputs", async () => {
     const directory = path.join(tempDir(), "structure.pdb");
     fs.mkdirSync(directory);
-    const asDirectory = planWorkflow(example("structure-analysis.yaml"), {
+    const asDirectory = await planWorkflow(example("structure-analysis.yaml"), {
       inputs: { structure: directory },
       paths: testPaths(),
     });
@@ -490,7 +490,7 @@ describe("file access", () => {
 
     const textFile = path.join(tempDir(), "structure.txt");
     fs.copyFileSync(FIXTURE, textFile);
-    const badFormat = planWorkflow(example("structure-analysis.yaml"), {
+    const badFormat = await planWorkflow(example("structure-analysis.yaml"), {
       inputs: { structure: textFile },
       paths: testPaths(),
     });
@@ -501,7 +501,7 @@ describe("file access", () => {
     const oversized = path.join(tempDir(), "oversized.pdb");
     fs.writeFileSync(oversized, "");
     fs.truncateSync(oversized, 65 * 1024 * 1024);
-    const tooLarge = planWorkflow(example("structure-analysis.yaml"), {
+    const tooLarge = await planWorkflow(example("structure-analysis.yaml"), {
       inputs: { structure: oversized },
       paths: testPaths(),
     });
@@ -529,20 +529,20 @@ describe("determinism", () => {
     "    first:\n      type: structure_file\n      required: true\n    second:\n      type: structure_file\n      required: true\n",
   );
 
-  it("replans identical YAML and input bytes with reordered input keys", () => {
+  it("replans identical YAML and input bytes with reordered input keys", async () => {
     const paths = testPaths();
-    const one = planWorkflow(twoInputs, { inputs: { first: FIXTURE, second: FIXTURE }, paths });
-    const two = planWorkflow(twoInputs, { inputs: { second: FIXTURE, first: FIXTURE }, paths });
+    const one = await planWorkflow(twoInputs, { inputs: { first: FIXTURE, second: FIXTURE }, paths });
+    const two = await planWorkflow(twoInputs, { inputs: { second: FIXTURE, first: FIXTURE }, paths });
     expect(one.valid && two.valid).toBe(true);
     expect(one.plan!.planId).toBe(two.plan!.planId);
     expect(Object.keys(one.plan!.inputs)).toEqual(["first", "second"]);
     expect(one.plan!.steps).toEqual(two.plan!.steps);
   });
 
-  it("changes the plan id when YAML bytes or the input file change", () => {
+  it("changes the plan id when YAML bytes or the input file change", async () => {
     const paths = testPaths();
-    const base = planWorkflow(example("structure-analysis.yaml"), { inputs: { structure: FIXTURE }, paths });
-    const edited = planWorkflow(
+    const base = await planWorkflow(example("structure-analysis.yaml"), { inputs: { structure: FIXTURE }, paths });
+    const edited = await planWorkflow(
       example("structure-analysis.yaml").replace("  version: 0.1.0", "  version: 0.1.0\n  description: edited"),
       { inputs: { structure: FIXTURE }, paths },
     );
@@ -550,20 +550,20 @@ describe("determinism", () => {
 
     const copy = path.join(tempDir(), "1CRN.pdb");
     fs.copyFileSync(FIXTURE, copy);
-    const before = planWorkflow(example("structure-analysis.yaml"), { inputs: { structure: copy }, paths });
+    const before = await planWorkflow(example("structure-analysis.yaml"), { inputs: { structure: copy }, paths });
     fs.appendFileSync(copy, "\n");
-    const after = planWorkflow(example("structure-analysis.yaml"), { inputs: { structure: copy }, paths });
+    const after = await planWorkflow(example("structure-analysis.yaml"), { inputs: { structure: copy }, paths });
     expect(before.plan!.planId).not.toBe(after.plan!.planId);
   });
 
-  it("changes the plan id when the installation fingerprint changes", () => {
+  it("changes the plan id when the installation fingerprint changes", async () => {
     const firstPaths = testPaths();
     installFakeBoltz(firstPaths, `python-${"a".repeat(64)}`);
-    const first = planWorkflow(example("boltz-analysis.yaml"), { inputs: { sequence: SEQUENCE }, paths: firstPaths });
+    const first = await planWorkflow(example("boltz-analysis.yaml"), { inputs: { sequence: SEQUENCE }, paths: firstPaths });
 
     const secondPaths = testPaths();
     installFakeBoltz(secondPaths, `python-${"b".repeat(64)}`);
-    const second = planWorkflow(example("boltz-analysis.yaml"), { inputs: { sequence: SEQUENCE }, paths: secondPaths });
+    const second = await planWorkflow(example("boltz-analysis.yaml"), { inputs: { sequence: SEQUENCE }, paths: secondPaths });
 
     expect(first.valid && second.valid).toBe(true);
     expect(first.plan!.planId).not.toBe(second.plan!.planId);

@@ -520,3 +520,17 @@ describe("verifyInstallation", () => {
     expect(failing).toMatchObject({ passed: false, output: "no CUDA" });
   });
 });
+
+describe("RFD4 validateInput companion overlay", () => {
+  it("validates mapped managed files after the originals are removed and rejects missing, extra and duplicate IDs", async () => {
+    await stage();
+    const mapped = context.companionInputs!;
+    fs.rmSync(path.join(root, "target.cif"));
+    fs.rmSync(path.join(root, "other"), { recursive: true, force: true });
+    await expect(adapter.validateInput(context.inputPath, { companionInputs: mapped })).resolves.toBeUndefined();
+    await expect(adapter.validateInput(spec)).rejects.toBeDefined(); // originals are gone
+    await expect(adapter.validateInput(context.inputPath, { companionInputs: [mapped[0]!] })).rejects.toBeDefined();
+    await expect(adapter.validateInput(context.inputPath, { companionInputs: [...mapped, { id: "extra", path: mapped[0]!.path }] })).rejects.toBeDefined();
+    await expect(adapter.validateInput(context.inputPath, { companionInputs: [mapped[0]!, mapped[0]!] })).rejects.toBeDefined();
+  });
+});

@@ -12,7 +12,19 @@ export const sha256Of = (data: string | Buffer): string => createHash("sha256").
 
 /** Writes a ready fake local Boltz installation (no network) and returns its record. */
 export function installFakeBoltz(paths: MoldeskPaths, fingerprint = `python-${"a".repeat(64)}`): InstalledModel {
-  const manifest = listAvailableModels().find((entry) => entry.name === "boltz")!;
+  return installFakeModel(paths, "boltz", fingerprint);
+}
+
+/**
+ * Writes a ready fake local installation for any bundled model (real manifest, no network) and
+ * returns its record. Production code has no knowledge of this helper.
+ */
+export function installFakeModel(
+  paths: MoldeskPaths,
+  modelName: string,
+  fingerprint = `python-${"a".repeat(64)}`,
+): InstalledModel {
+  const manifest = listAvailableModels().find((entry) => entry.name === modelName)!;
   const installDir = modelInstallDir(manifest.name, manifest.modelVersion, fingerprint, { MOLDESK_HOME: paths.home });
   fs.mkdirSync(installDir, { recursive: true });
   const record: InstalledModel = {

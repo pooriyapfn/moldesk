@@ -6,6 +6,7 @@ import { runCommand, type CompanionInputRef } from "@moldesk/runtime";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import type {
   CollectedOutput,
+  InputValidationContext,
   InstallContext,
   InstallPlan,
   ModelAdapterDefinition,
@@ -13,6 +14,7 @@ import type {
   RunContext,
   VerificationResult,
 } from "../index.js";
+import { companionOverlay } from "../companion-overlay.js";
 import { collectGlobOutputs } from "../outputs.js";
 import { diffdockOperation } from "./operation.js";
 import { describeDiffDockVisualization } from "./visualization.js";
@@ -405,7 +407,7 @@ export const diffdockAdapter: ModelAdapterDefinition = {
   operation: diffdockOperation,
   params: PARAMS,
 
-  async validateInput(inputPath: string): Promise<void> {
+  async validateInput(inputPath: string, validation?: InputValidationContext): Promise<void> {
     if (!fs.existsSync(inputPath)) {
       throw invalidInput(`Input file not found: ${inputPath}.`, "Provide a path to an existing .json job file.");
     }
@@ -416,15 +418,23 @@ export const diffdockAdapter: ModelAdapterDefinition = {
     sanitizeJobName(job.jobName);
 
     const jobDir = path.dirname(inputPath);
+    const overlay = companionOverlay(
+      validation,
+      job.ligand.path !== undefined ? ["protein", "ligand"] : ["protein"],
+      (message) => {
+        throw invalidInput(message, "Validate against exactly the companions the job declares.");
+      },
+    );
     const proteinAbs = resolveJobRelative(jobDir, job.proteinPath);
     requireExtension(proteinAbs, [".pdb"], "protein");
-    requireRegularFile(proteinAbs, "protein");
-    sniffPdb(proteinAbs);
+    const proteinFile = overlay ? overlay.get("protein")! : proteinAbs;
+    requireRegularFile(proteinFile, "protein");
+    sniffPdb(proteinFile);
 
     if (job.ligand.path !== undefined) {
       const ligandAbs = resolveJobRelative(jobDir, job.ligand.path);
       requireExtension(ligandAbs, [".sdf", ".mol2"], "ligand");
-      requireRegularFile(ligandAbs, "ligand");
+      requireRegularFile(overlay ? overlay.get("ligand")! : ligandAbs, "ligand");
     } else {
       sniffSmiles(job.ligand.smiles!);
     }

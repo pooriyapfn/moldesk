@@ -10,6 +10,7 @@ export type {
   OperationJsonValue,
   OperationOutputCollection,
   OperationParameterDefaults,
+  OperationPlatformDefaults,
   OperationPolicies,
   OperationValueDescriptor,
   ToolOperationContract,
@@ -24,6 +25,8 @@ export {
   operationContractCatalog,
 } from "./registry.js";
 export type { CreateOperationRegistryOptions, OperationRegistry } from "./registry.js";
+export { validateProvidedOperationParameters } from "./parameters.js";
+export type { ProvidedOperationParameters } from "./parameters.js";
 export { validateOperationContract } from "./validation.js";
 export { runModelOperation } from "./run-model.js";
 export type {

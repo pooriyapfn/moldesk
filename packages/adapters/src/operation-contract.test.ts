@@ -134,3 +134,30 @@ describe("validateModelOperationMetadata", () => {
     expect(hook).not.toHaveBeenCalled();
   });
 });
+
+describe("parameterDefaultsByPlatform", () => {
+  const params: ParamDescriptor[] = [
+    { name: "device", type: "string", enum: ["cpu", "mps"] },
+    { name: "seed", type: "number", integer: true, randomDefault: true },
+    { name: "level", type: "number", min: 1, max: 3, integer: true },
+  ];
+  const withTable = (table: unknown, dyn = ["device", "seed", "level"]) =>
+    errorsFor(metadata({ dynamicDefaultParameters: dyn, parameterDefaultsByPlatform: table }), context({ params, hasDefaultResolver: true }));
+
+  it("accepts a valid table", () => {
+    expect(withTable({ "darwin-arm64": { device: "mps", level: 2 } })).toEqual([]);
+  });
+  it("rejects unknown platforms, names, random parameters, bad values and dangerous keys", () => {
+    expect(withTable({ "win-x64": {} }).join()).toContain("not a supported platform");
+    expect(withTable({ "linux-x64": { nope: 1 } }).join()).toContain("not a declared parameter");
+    expect(withTable({ "linux-x64": { seed: 1 } }).join()).toContain("random-default");
+    expect(withTable({ "linux-x64": { device: "gpu" } }).join()).toContain("one of");
+    expect(withTable({ "linux-x64": { level: 9 } }).join()).toContain("<= 3");
+    expect(withTable({ "linux-x64": { level: 1.5 } }).join()).toContain("integer");
+    expect(withTable({ "linux-x64": { device: 1 } }).join()).toContain("must be a string");
+    expect(withTable(JSON.parse('{"__proto__": {}}')).join()).toContain("dangerous");
+  });
+  it("requires names to be declared dynamic", () => {
+    expect(withTable({ "linux-x64": { device: "mps" } }, ["seed"]).join()).toContain("dynamic-default");
+  });
+});

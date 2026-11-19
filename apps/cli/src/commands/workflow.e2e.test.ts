@@ -67,10 +67,45 @@ describe("moldesk workflow (real compiler)", () => {
     await run("schema", "--json");
     expect(singleJson()).toEqual({
       schema: JSON.parse(JSON.stringify(workflowJsonSchema())),
+      schemas: {
+        "moldesk.ai/v1alpha1": JSON.parse(JSON.stringify(workflowJsonSchema({ apiVersion: "moldesk.ai/v1alpha1" }))),
+        "moldesk.ai/v1alpha2": JSON.parse(JSON.stringify(workflowJsonSchema({ apiVersion: "moldesk.ai/v1alpha2" }))),
+      },
       operations: JSON.parse(JSON.stringify(workflowOperationCatalog())),
     });
     expect(process.exitCode).toBeUndefined();
     expectNoHomeWrites();
+  });
+
+  it("selects the requested language version for `schema` and rejects an unknown one", async () => {
+    await run("schema", "--api-version", "moldesk.ai/v1alpha2", "--json");
+    const output = singleJson() as { schema: { $id: string }; operations: Array<{ uses: string }> };
+    expect(output.schema.$id).toContain("v1alpha2");
+    expect(output.operations.map((operation) => operation.uses)).toContain("moldesk/model/proteinmpnn@1");
+    expect(process.exitCode).toBeUndefined();
+
+    logs.length = 0;
+    errors.length = 0;
+    await run("schema", "--api-version", "moldesk.ai/v9", "--json");
+    expect(JSON.parse((errors[0] ?? logs[0])!).code).toBe("INVALID_WORKFLOW_API_VERSION");
+    expect(process.exitCode).not.toBe(0);
+  });
+
+  it("validates the native examples under the new language version", async () => {
+    for (const name of ["proteinmpnn-native", "boltz-native"]) {
+      logs.length = 0;
+      await run("validate", path.join(REPO_ROOT, `examples/workflows/${name}.yaml`), "--json");
+      expect(singleJson()).toMatchObject({ status: "ok", valid: true, apiVersion: "moldesk.ai/v1alpha2" });
+    }
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it("plans a native workflow asynchronously and reports a missing installation as a diagnostic", async () => {
+    await run("plan", path.join(REPO_ROOT, "examples/workflows/proteinmpnn-native.yaml"), "--input", `backbone=${FIXTURE}`, "--json");
+    const failure = JSON.parse((errors[0] ?? logs[0])!) as { code: string; message: string };
+    expect(failure.code).toBe("WORKFLOW_PLAN_FAILED");
+    expect(failure.message).toContain("WORKFLOW_MODEL_NOT_INSTALLED");
+    expect(process.exitCode).toBe(2);
   });
 
   it("validates the offline example", async () => {

@@ -116,6 +116,9 @@ export function createModelOperationContract(
       dynamic: [...metadata.dynamicDefaultParameters],
       random: randomNames,
       resolution: "execution-preflight",
+      ...(metadata.parameterDefaultsByPlatform !== undefined
+        ? { byPlatform: cloneData(metadata.parameterDefaultsByPlatform) }
+        : {}),
     },
     companions: {
       discovery: typeof adapter.resolveCompanionInputs === "function" ? "adapter-hook" : "none",

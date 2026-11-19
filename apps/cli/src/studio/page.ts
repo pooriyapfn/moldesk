@@ -212,10 +212,15 @@ function renderInputs(declarations) {
   root.append(text("h2", "Inputs"));
   for (const declaration of declarations) {
     const label = text("label", undefined, "field");
-    const caption = text("span", declaration.name + (declaration.required ? " (required)" : "") + " · " + declaration.type);
+    const descriptor = declaration.descriptor;
+    const kindLabel = descriptor
+      ? descriptor.kind + " " + descriptor.semantic + (descriptor.formats ? " " + descriptor.formats.join("|") : "")
+      : declaration.type;
+    const caption = text("span", declaration.name + (declaration.required ? " (required)" : "") + " · " + kindLabel);
     const input = text("input");
     input.dataset.inputName = declaration.name;
-    input.placeholder = declaration.type === "protein_sequence" ? "Amino-acid sequence" : "Workspace-relative or absolute file path";
+    const inputKind = declaration.inputKind || (declaration.type === "protein_sequence" ? "sequence" : "path");
+    input.placeholder = inputKind === "sequence" ? "Amino-acid sequence" : inputKind === "json" ? "Inline JSON value" : "Workspace-relative or absolute file path";
     input.autocomplete = "off";
     if (Object.prototype.hasOwnProperty.call(previous, declaration.name)) input.value = previous[declaration.name];
     input.addEventListener("input", () => bumpRevision());
@@ -304,8 +309,11 @@ function renderPlan() {
   table.className = "kv";
   for (const [name, input] of Object.entries(plan.inputs)) {
     table.append(text("dt", name));
-    const detail = input.format ? " (" + input.format + ", " + input.sizeBytes + " bytes, sha256 " + input.sha256.slice(0, 12) + "…)" : "";
-    table.append(text("dd", String(input.value) + detail));
+    const kind = input.descriptor ? input.descriptor.kind + " " + input.descriptor.semantic + (input.descriptor.formats ? " " + input.descriptor.formats.join("|") : "") + ", " : "";
+    const detail = input.descriptor
+      ? " (" + kind + input.sizeBytes + " bytes, sha256 " + input.sha256.slice(0, 12) + "…)"
+      : input.format ? " (" + input.format + ", " + input.sizeBytes + " bytes, sha256 " + input.sha256.slice(0, 12) + "…)" : "";
+    table.append(text("dd", String(input.descriptor && input.descriptor.kind === "value" ? input.descriptor.semantic + " value" : input.value) + detail));
   }
   $("planDetails").append(table);
   renderInspector();
@@ -324,7 +332,17 @@ function renderInspector() {
   add("version", String(step.operationVersion));
   add("needs", step.needs.length ? step.needs.join(", ") : "—");
   add("bindings", step.bindings.map((binding) => binding.input + " = " + renderBinding(binding.source)).join("; ") || "—");
-  add("outputs", step.outputs.map((output) => output.name + ": " + output.type).join("; ") || "—");
+  add("outputs", step.outputs.map((output) => output.type !== undefined
+    ? output.name + ": " + output.type
+    : output.name + ": " + output.value.semantic + (output.value.formats ? " " + output.value.formats.join("|") : "") + " × " + output.minItems + ".." + (output.maxItems === undefined ? "n" : output.maxItems)).join("; ") || "—");
+  if (step.parameters) {
+    const supplied = Object.entries(step.parameters.supplied).map((entry) => entry[0] + "=" + entry[1]).join(" ");
+    add("parameters", supplied || "—");
+    if (step.parameters.deferred.length > 0) add("decided at run time", step.parameters.deferred.join(", "));
+    add("contract", step.operationContractFingerprint.slice(0, 12) + "…");
+    const group = (state.plan.companions || []).find((item) => item.stepId === step.id);
+    if (group) add("companions", group.files.length ? group.files.map((file) => file.id + " (" + file.sizeBytes + " bytes, sha256 " + file.sha256.slice(0, 12) + "…)").join("; ") : "none");
+  }
   const requirement = state.plan.requirements.find((item) => item.stepId === step.id);
   if (requirement) add("backend", requirement.backend + (requirement.model ? " · " + requirement.model.name + " " + requirement.model.modelVersion : ""));
   root.append(table);
@@ -417,14 +435,16 @@ function renderRun(snapshot) {
     for (const artifact of snapshot.artifacts) {
       const row = text("div", undefined, "artifact");
       row.append(statusBadge(artifact.verified ? "verified" : "unverified"));
-      row.append(text("span", artifact.id + " · " + artifact.type + " · " + artifact.format, "mono"));
+      const membership = artifact.outputName !== undefined ? " · " + artifact.outputName + "[" + artifact.outputIndex + "]" : "";
+      row.append(text("span", artifact.id + " · " + artifact.type + membership + " · " + artifact.format, "mono"));
       if (artifact.verified) {
         const link = document.createElement("a");
         link.href = "/api/runs/" + encodeURIComponent(snapshot.runId) + "/artifacts/" + encodeURIComponent(artifact.id) + "?session=" + encodeURIComponent(SESSION);
         link.textContent = "Download";
-        link.setAttribute("download", artifact.id + "." + artifact.format);
+        link.setAttribute("download", artifact.id + "." + String(artifact.format).replace(/^[.]/, ""));
         row.append(link);
-        if (artifact.type === "protein_structure") {
+        const nativeStructure = artifact.valueDescriptor && artifact.valueDescriptor.kind === "file" && artifact.valueDescriptor.semantic === "structure" && [".pdb", ".ent", ".cif", ".mmcif"].indexOf(artifact.format) >= 0;
+        if (artifact.type === "protein_structure" || nativeStructure) {
           const preview = document.createElement("a");
           preview.href = "/api/runs/" + encodeURIComponent(snapshot.runId) + "/artifacts/" + encodeURIComponent(artifact.id) + "/preview?session=" + encodeURIComponent(SESSION);
           preview.target = "_blank";

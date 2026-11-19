@@ -11,6 +11,26 @@ export interface WorkflowApprovalSummary {
   inputs: Array<{ name: string; value: string; format?: string; sizeBytes?: number }>;
   steps: Array<{ id: string; uses: string; needs: string[] }>;
   plan: WorkflowPlan;
+  /** Shape-2 plans only. Additive; absent for legacy plans. */
+  apiVersion?: string;
+  /** Per-step resolved operation, fingerprints, typed collections, parameters and installation. */
+  operations?: Array<{
+    stepId: string;
+    uses: string;
+    mode: string;
+    operationContractFingerprint: string;
+    presetBindingFingerprint?: string;
+    outputs: Array<{ name: string; semantic: string; formats?: string[]; minItems: number; maxItems?: number }>;
+    parameters: {
+      supplied: Record<string, string>;
+      staticValues: Record<string, unknown>;
+      /** Decided at execution preflight; no value is shown or approved here. */
+      deferred: string[];
+    };
+    installation?: { name: string; modelVersion: string; adapterVersion: string; installationId: string; environmentFingerprint: string };
+  }>;
+  /** Full primary and companion file inventory with sizes and hashes. */
+  files?: Array<{ stepId?: string; role: "primary" | "companion"; id: string; path: string; declaredSourcePath?: string; sizeBytes: number; sha256: string }>;
 }
 
 /**
@@ -25,6 +45,7 @@ export interface ApproveWorkflowPlanOptions {
 }
 
 function summarize(plan: WorkflowPlan): WorkflowApprovalSummary {
+  if (plan.schemaVersion === 2) return summarizeV2(plan);
   const backends = [...new Set(plan.requirements.map((requirement) => requirement.backend))];
   return {
     planId: plan.planId,
@@ -37,6 +58,77 @@ function summarize(plan: WorkflowPlan): WorkflowApprovalSummary {
       ...(input.sizeBytes !== undefined ? { sizeBytes: input.sizeBytes } : {}),
     })),
     steps: plan.steps.map((step) => ({ id: step.id, uses: step.uses, needs: step.needs })),
+    plan,
+  };
+}
+
+function summarizeV2(plan: Extract<WorkflowPlan, { schemaVersion: 2 }>): WorkflowApprovalSummary {
+  const backends = [...new Set(plan.requirements.map((requirement) => requirement.backend))];
+  const files: NonNullable<WorkflowApprovalSummary["files"]> = [];
+  for (const [name, input] of Object.entries(plan.inputs)) {
+    if (input.descriptor.kind === "file") {
+      files.push({ role: "primary", id: name, path: input.value, sizeBytes: input.sizeBytes, sha256: input.sha256 });
+    }
+  }
+  for (const group of plan.companions) {
+    for (const file of group.files) {
+      files.push({
+        stepId: group.stepId,
+        role: "companion",
+        id: file.id,
+        path: file.sourcePath,
+        declaredSourcePath: file.declaredSourcePath,
+        sizeBytes: file.sizeBytes,
+        sha256: file.sha256,
+      });
+    }
+  }
+  return {
+    planId: plan.planId,
+    workflowSha256: plan.workflowSha256,
+    backend: backends.length > 0 ? backends.join(", ") : "local",
+    apiVersion: plan.apiVersion,
+    inputs: Object.entries(plan.inputs).map(([name, input]) => ({
+      name,
+      value: input.descriptor.kind === "file" ? input.value : `${input.descriptor.semantic} (${input.sizeBytes} bytes)`,
+      ...(input.extension ? { format: input.extension } : {}),
+      sizeBytes: input.sizeBytes,
+    })),
+    steps: plan.steps.map((step) => ({ id: step.id, uses: step.uses, needs: step.needs })),
+    operations: plan.steps.map((step) => {
+      const model = plan.requirements.find((requirement) => requirement.stepId === step.id)?.model;
+      return {
+        stepId: step.id,
+        uses: step.uses,
+        mode: step.mode,
+        operationContractFingerprint: step.operationContractFingerprint,
+        ...(step.preset ? { presetBindingFingerprint: step.preset.bindingFingerprint } : {}),
+        outputs: step.outputs.map((output) => ({
+          name: output.name,
+          semantic: output.value.semantic,
+          ...(output.value.kind === "file" ? { formats: [...output.value.formats] } : {}),
+          minItems: output.minItems,
+          ...(output.maxItems !== undefined ? { maxItems: output.maxItems } : {}),
+        })),
+        parameters: {
+          supplied: { ...step.parameters.supplied },
+          staticValues: { ...step.parameters.staticValues },
+          deferred: [...step.parameters.deferred],
+        },
+        ...(model
+          ? {
+              installation: {
+                name: model.name,
+                modelVersion: model.modelVersion,
+                adapterVersion: model.adapterVersion,
+                installationId: model.installationId,
+                environmentFingerprint: model.environmentFingerprint,
+              },
+            }
+          : {}),
+      };
+    }),
+    files,
     plan,
   };
 }

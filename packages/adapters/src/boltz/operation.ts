@@ -15,5 +15,9 @@ export const boltzOperation = {
     { id: "plddt", semantic: "array", formats: [".npz"], cardinality: "many" },
   ],
   dynamicDefaultParameters: ["accelerator", "write_full_pae"],
+  parameterDefaultsByPlatform: {
+    "darwin-arm64": { accelerator: "mps", write_full_pae: true },
+    "linux-x64": { accelerator: "gpu", write_full_pae: false },
+  },
   policies: MODEL_OPERATION_POLICIES,
 } as const satisfies ModelOperationMetadata;

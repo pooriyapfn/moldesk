@@ -207,3 +207,18 @@ describe("BindCraft2 installation verification", () => {
     expect(runner).not.toHaveBeenCalled();
   });
 });
+
+describe("BindCraft2 validateInput companion overlay", () => {
+  it("validates mapped managed files after the originals are removed and rejects missing, extra and duplicate IDs", async () => {
+    await stage();
+    const mapped = context.companionInputs!;
+    fs.rmSync(path.join(root, "target.pdb"));
+    await expect(adapter.validateInput(context.inputPath, { companionInputs: mapped })).resolves.toBeUndefined();
+    // Omitting the overlay keeps ordinary behavior: the declared original is gone.
+    await expect(adapter.validateInput(path.join(root, "campaign.json"))).rejects.toBeDefined();
+    const first = mapped[0]!;
+    await expect(adapter.validateInput(context.inputPath, { companionInputs: [] })).rejects.toBeDefined();
+    await expect(adapter.validateInput(context.inputPath, { companionInputs: [...mapped, { id: "extra", path: first.path }] })).rejects.toBeDefined();
+    await expect(adapter.validateInput(context.inputPath, { companionInputs: [first, first] })).rejects.toBeDefined();
+  });
+});

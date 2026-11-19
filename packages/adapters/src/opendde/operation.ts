@@ -16,5 +16,9 @@ export const openddeOperation = {
     { id: "resolved_job", semantic: "json", formats: [".json"], cardinality: "one" },
   ],
   dynamicDefaultParameters: ["device"],
+  parameterDefaultsByPlatform: {
+    "darwin-arm64": { device: "mps" },
+    "linux-x64": { device: "cuda" },
+  },
   policies: MODEL_OPERATION_POLICIES,
 } as const satisfies ModelOperationMetadata;

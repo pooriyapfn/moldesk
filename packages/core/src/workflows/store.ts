@@ -4,10 +4,13 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import type Database from "better-sqlite3";
+import type { OperationValueDescriptor } from "@moldesk/adapters";
 import { getMoldeskPaths, type MoldeskPaths } from "@moldesk/runtime";
 import { MoldeskError } from "../errors.js";
 import { sha256Text } from "../hash.js";
 import { decodeWorkflowSource, type WorkflowPlan, type WorkflowSource } from "./compiler.js";
+import { parseStoredWorkflowPlan } from "./plan-compatibility.js";
+import type { WorkflowOperationCatalog } from "./operations.js";
 import { parseWorkflowDocument } from "./schema.js";
 import type { WorkflowValueType } from "./operations.js";
 
@@ -67,6 +70,51 @@ export interface WorkflowAttemptOutputs {
   fingerprints?: Record<string, string>;
 }
 
+/** One verified file of a native output collection; the path is run-relative and managed. */
+export interface WorkflowNativeItem {
+  relativePath: string;
+  sha256: string;
+  sizeBytes: number;
+  /** Lower-case dotted extension, e.g. `.cif`. */
+  extension: string;
+}
+
+export interface WorkflowNativeCollection {
+  value: OperationValueDescriptor;
+  /** Deterministically ordered; an empty collection stays present with `items: []`. */
+  items: WorkflowNativeItem[];
+}
+
+/** A durable reference to a collection item (never the child's original path). */
+export interface WorkflowNativeGroupMember {
+  role: string;
+  collection: string;
+  index: number;
+}
+
+export interface WorkflowNativeGroup {
+  id: string;
+  key: Record<string, string | number>;
+  members: WorkflowNativeGroupMember[];
+}
+
+/** Native collection payload (`schemaVersion: 2`). Legacy-language executions keep `WorkflowAttemptOutputs`. */
+export interface WorkflowNativeAttemptOutputs {
+  schemaVersion: 2;
+  outputs: Record<string, WorkflowNativeCollection>;
+  groups: WorkflowNativeGroup[];
+  childRunId?: string;
+  fingerprints?: Record<string, string>;
+  /** Actual supplied and effective parameters of the child run, when it is a model step. */
+  parameters?: { supplied: Record<string, string>; effective: Record<string, unknown> };
+}
+
+export type WorkflowStoredOutputs = WorkflowAttemptOutputs | WorkflowNativeAttemptOutputs;
+
+export function isNativeAttemptOutputs(outputs: WorkflowStoredOutputs | null | undefined): outputs is WorkflowNativeAttemptOutputs {
+  return outputs != null && (outputs as { schemaVersion?: unknown }).schemaVersion === 2;
+}
+
 export interface WorkflowAttemptRecord {
   attemptId: string;
   runId: string;
@@ -78,7 +126,7 @@ export interface WorkflowAttemptRecord {
   /** Child model run ID, written as soon as its record is durable and before the provider starts. */
   childRunId: string | null;
   error: WorkflowErrorInfo | null;
-  outputs: WorkflowAttemptOutputs | null;
+  outputs: WorkflowStoredOutputs | null;
   startedAt: string | null;
   finishedAt: string | null;
 }
@@ -88,12 +136,17 @@ export interface WorkflowArtifactRecord {
   runId: string;
   stepId: string;
   producerStepId: string;
-  type: WorkflowValueType;
+  /** A legacy value token, or the shared file semantic of a native collection item. */
+  type: WorkflowValueType | string;
   format: string;
   relativePath: string;
   sha256: string;
   sizeBytes: number;
   createdAt: string;
+  /** Native items only: the output collection, the item's index in it and the shared descriptor. */
+  outputName?: string;
+  outputIndex?: number;
+  valueDescriptor?: OperationValueDescriptor;
 }
 
 export interface WorkflowEventRecord {
@@ -128,16 +181,25 @@ export interface WorkflowApprovalRecord {
 export interface WorkflowCacheFile {
   output: string;
   relativeName: string;
-  type: WorkflowValueType;
+  type: WorkflowValueType | string;
   format: string;
   sha256: string;
   sizeBytes: number;
+}
+
+/** Versioned native cache payload: ordered collection membership (empty collections included) and groups. */
+export interface WorkflowNativeCachePayload {
+  schemaVersion: 2;
+  collections: Record<string, { value: OperationValueDescriptor; items: Array<{ relativeName: string; extension: string; sha256: string; sizeBytes: number }> }>;
+  groups: WorkflowNativeGroup[];
 }
 
 export interface WorkflowCacheRecord {
   cacheKey: string;
   generationId: string;
   files: WorkflowCacheFile[];
+  /** Present on native entries only; legacy rows decode without it. */
+  payload?: WorkflowNativeCachePayload;
   createdAt: string;
 }
 
@@ -146,11 +208,14 @@ export interface NewWorkflowArtifact {
   runId: string;
   stepId: string;
   producerStepId: string;
-  type: WorkflowValueType;
+  type: WorkflowValueType | string;
   format: string;
   relativePath: string;
   sha256: string;
   sizeBytes: number;
+  outputName?: string;
+  outputIndex?: number;
+  valueDescriptor?: OperationValueDescriptor;
 }
 
 export interface RunOwner {
@@ -212,7 +277,7 @@ export const TERMINAL_ARTIFACT_RETENTION_DAYS = 90;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 /** Loaded lazily so a platform without a better-sqlite3 binary only breaks workflow commands. */
 function loadDatabase(): typeof Database {
@@ -231,7 +296,7 @@ function toPlan(row: Row): WorkflowPlanRecord {
     schemaVersion: row["schema_version"] as number,
     workflowSha256: row["workflow_sha256"] as string,
     source: row["source_yaml"] as string,
-    plan: JSON.parse(row["plan_json"] as string) as WorkflowPlan,
+    plan: parseStoredWorkflowPlan(row["plan_json"] as string),
     cacheEnabled: row["cache_enabled"] === 1,
     createdAt: row["created_at"] as string,
   };
@@ -278,7 +343,7 @@ function toAttempt(row: Row): WorkflowAttemptRecord {
     error: row["error_code"]
       ? { code: row["error_code"] as string, message: row["error_message"] as string }
       : null,
-    outputs: row["output_json"] ? (JSON.parse(row["output_json"] as string) as WorkflowAttemptOutputs) : null,
+    outputs: row["output_json"] ? (JSON.parse(row["output_json"] as string) as WorkflowStoredOutputs) : null,
     startedAt: (row["started_at"] as string | null) ?? null,
     finishedAt: (row["finished_at"] as string | null) ?? null,
   };
@@ -290,12 +355,21 @@ function toArtifact(row: Row): WorkflowArtifactRecord {
     runId: row["run_id"] as string,
     stepId: row["step_id"] as string,
     producerStepId: row["producer_step_id"] as string,
-    type: row["type"] as WorkflowValueType,
+    type: row["type"] as string,
     format: row["format"] as string,
     relativePath: row["relative_path"] as string,
     sha256: row["sha256"] as string,
     sizeBytes: row["size_bytes"] as number,
     createdAt: row["created_at"] as string,
+    ...(row["output_name"] != null
+      ? {
+          outputName: row["output_name"] as string,
+          outputIndex: row["output_index"] as number,
+          ...(row["value_descriptor_json"] != null
+            ? { valueDescriptor: JSON.parse(row["value_descriptor_json"] as string) as OperationValueDescriptor }
+            : {}),
+        }
+      : {}),
   };
 }
 
@@ -318,6 +392,7 @@ function toCache(row: Row | undefined): WorkflowCacheRecord | undefined {
     cacheKey: row["cache_key"] as string,
     generationId: row["generation_id"] as string,
     files: JSON.parse(row["files_json"] as string) as WorkflowCacheFile[],
+    ...(row["payload_json"] != null ? { payload: JSON.parse(row["payload_json"] as string) as WorkflowNativeCachePayload } : {}),
     createdAt: row["created_at"] as string,
   };
 }
@@ -326,20 +401,22 @@ export class WorkflowStore {
   private constructor(
     private readonly db: Database.Database,
     private readonly now: () => string,
+    /** Catalog used to revalidate injected plans; `undefined` means the bundled one. */
+    private readonly catalog?: WorkflowOperationCatalog,
   ) {}
 
-  static open(paths: MoldeskPaths = getMoldeskPaths(), options: { now?: () => string } = {}): WorkflowStore {
+  static open(paths: MoldeskPaths = getMoldeskPaths(), options: { now?: () => string; catalog?: WorkflowOperationCatalog } = {}): WorkflowStore {
     fs.mkdirSync(paths.state, { recursive: true });
     return WorkflowStore.openFile(path.join(paths.state, "workflows.sqlite"), options);
   }
 
-  static openFile(file: string, options: { now?: () => string } = {}): WorkflowStore {
+  static openFile(file: string, options: { now?: () => string; catalog?: WorkflowOperationCatalog } = {}): WorkflowStore {
     const db = new (loadDatabase())(file);
     db.pragma("journal_mode = WAL");
     db.pragma("busy_timeout = 5000");
     db.pragma("foreign_keys = ON");
     WorkflowStore.migrate(db);
-    return new WorkflowStore(db, options.now ?? nowIso);
+    return new WorkflowStore(db, options.now ?? nowIso, options.catalog);
   }
 
   private static migrate(db: Database.Database): void {
@@ -410,7 +487,9 @@ export class WorkflowStore {
           sha256 TEXT NOT NULL,
           size_bytes INTEGER NOT NULL,
           created_at TEXT NOT NULL,
-          UNIQUE(run_id, step_id, type, format)
+          output_name TEXT,
+          output_index INTEGER,
+          value_descriptor_json TEXT
         );
         CREATE TABLE IF NOT EXISTS events (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -472,6 +551,43 @@ export class WorkflowStore {
       if (!cacheColumns.some((column) => column.name === "generation_id")) {
         db.exec("ALTER TABLE cache_entries ADD COLUMN generation_id TEXT");
       }
+      // Forward migration from schema 3: native collection membership. The legacy table carried a
+      // UNIQUE(run_id, step_id, type, format) constraint that a multi-file collection cannot satisfy,
+      // so it is rebuilt (rows keep their order and values) and the constraint becomes a partial
+      // index that applies to legacy rows only.
+      const artifactColumns = db.pragma("table_info(artifacts)") as Array<{ name: string }>;
+      if (!artifactColumns.some((column) => column.name === "output_name")) {
+        db.exec(`
+          ALTER TABLE artifacts RENAME TO artifacts_v3;
+          CREATE TABLE artifacts (
+            artifact_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL REFERENCES runs(run_id),
+            step_id TEXT NOT NULL,
+            producer_step_id TEXT NOT NULL,
+            type TEXT NOT NULL,
+            format TEXT NOT NULL,
+            relative_path TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            output_name TEXT,
+            output_index INTEGER,
+            value_descriptor_json TEXT
+          );
+          INSERT INTO artifacts (artifact_id, run_id, step_id, producer_step_id, type, format, relative_path, sha256, size_bytes, created_at)
+            SELECT artifact_id, run_id, step_id, producer_step_id, type, format, relative_path, sha256, size_bytes, created_at
+            FROM artifacts_v3 ORDER BY rowid;
+          DROP TABLE artifacts_v3;
+        `);
+      }
+      db.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS artifacts_legacy_unique ON artifacts (run_id, step_id, type, format) WHERE output_name IS NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS artifacts_native_unique ON artifacts (run_id, step_id, output_name, output_index) WHERE output_name IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS artifacts_run ON artifacts (run_id);
+      `);
+      if (!(db.pragma("table_info(cache_entries)") as Array<{ name: string }>).some((column) => column.name === "payload_json")) {
+        db.exec("ALTER TABLE cache_entries ADD COLUMN payload_json TEXT");
+      }
       db.exec("UPDATE cache_entries SET generation_id = lower(hex(randomblob(16))) WHERE generation_id IS NULL");
       // Completed retention records from earlier versions remain completed, never pending.
       db.exec(`
@@ -513,10 +629,18 @@ export class WorkflowStore {
         "Plan the exact workflow bytes that will be stored and approved.",
       );
     }
-    const parsed = parseWorkflowDocument(text);
-    if (!parsed.valid || !parsed.workflow) {
+    const parsed = parseWorkflowDocument(text, this.catalog ? { catalog: this.catalog } : {});
+    if (!parsed.valid || !parsed.document) {
       throw missing("WORKFLOW_INVALID", "Cannot persist an invalid workflow plan.", "Validate the workflow first.");
     }
+    if (plan.schemaVersion === 2 && plan.apiVersion !== parsed.document.apiVersion) {
+      throw missing("WORKFLOW_PLAN_SOURCE_MISMATCH", "The plan's API version does not match the workflow source.", "Plan the exact workflow bytes.");
+    }
+    if (plan.schemaVersion === 2 && plan.execution.cache !== parsed.document.spec.execution.cache) {
+      throw missing("WORKFLOW_PLAN_SOURCE_MISMATCH", "The plan's cache setting does not match the workflow source.", "Plan the exact workflow bytes.");
+    }
+    // Rejects an inconsistent shape-2 plan (snapshot/fingerprint/requirement/ID) before it is stored.
+    parseStoredWorkflowPlan(JSON.stringify(plan));
     this.db
       .prepare(
         `INSERT INTO plans (plan_id, schema_version, workflow_sha256, source_yaml, plan_json, cache_enabled, created_at)
@@ -529,7 +653,7 @@ export class WorkflowStore {
         plan.workflowSha256,
         text,
         JSON.stringify(plan),
-        parsed.workflow.spec.execution.cache ? 1 : 0,
+        parsed.document.spec.execution.cache ? 1 : 0,
         this.now(),
       );
     const record = this.getPlan(plan.planId);
@@ -867,7 +991,7 @@ export class WorkflowStore {
     attemptId: string,
     status: WorkflowStepStatus,
     options: {
-      outputs?: WorkflowAttemptOutputs;
+      outputs?: WorkflowStoredOutputs;
       error?: WorkflowErrorInfo;
       cacheKey?: string;
       artifacts?: NewWorkflowArtifact[];
@@ -981,14 +1105,24 @@ export class WorkflowStore {
 
   /** Inserts an artifact row. Only called from inside a `finishAttempt` transaction. */
   private insertArtifact(artifact: NewWorkflowArtifact, at: string): void {
+    const native = artifact.outputName !== undefined;
+    if (native && (artifact.outputIndex === undefined || !Number.isSafeInteger(artifact.outputIndex) || artifact.outputIndex < 0)) {
+      throw missing("WORKFLOW_RUN_STATE_DAMAGED", `Artifact "${artifact.id}" has an invalid collection index.`, "Start a new run.");
+    }
+    const conflict = native
+      ? "ON CONFLICT(run_id, step_id, output_name, output_index) WHERE output_name IS NOT NULL"
+      : "ON CONFLICT(run_id, step_id, type, format) WHERE output_name IS NULL";
     this.db
       .prepare(
-        `INSERT INTO artifacts (artifact_id, run_id, step_id, producer_step_id, type, format, relative_path, sha256, size_bytes, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(run_id, step_id, type, format) DO UPDATE SET
+        `INSERT INTO artifacts (artifact_id, run_id, step_id, producer_step_id, type, format, relative_path, sha256, size_bytes, created_at,
+                                output_name, output_index, value_descriptor_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ${conflict} DO UPDATE SET
            artifact_id = excluded.artifact_id, producer_step_id = excluded.producer_step_id,
+           type = excluded.type, format = excluded.format,
            relative_path = excluded.relative_path, sha256 = excluded.sha256,
-           size_bytes = excluded.size_bytes, created_at = excluded.created_at`,
+           size_bytes = excluded.size_bytes, created_at = excluded.created_at,
+           value_descriptor_json = excluded.value_descriptor_json`,
       )
       .run(
         artifact.id,
@@ -1001,6 +1135,9 @@ export class WorkflowStore {
         artifact.sha256,
         artifact.sizeBytes,
         at,
+        artifact.outputName ?? null,
+        artifact.outputIndex ?? null,
+        artifact.valueDescriptor ? JSON.stringify(artifact.valueDescriptor) : null,
       );
   }
 
@@ -1025,6 +1162,7 @@ export class WorkflowStore {
     cacheKey: string,
     files: WorkflowCacheFile[],
     writeFiles: (generationId: string) => void,
+    payload?: WorkflowNativeCachePayload,
   ): WorkflowCacheRecord {
     const publish = this.db.transaction(() => {
       const at = this.now();
@@ -1032,12 +1170,12 @@ export class WorkflowStore {
       writeFiles(generationId);
       this.db
         .prepare(
-          `INSERT INTO cache_entries (cache_key, files_json, created_at, generation_id) VALUES (?, ?, ?, ?)
+          `INSERT INTO cache_entries (cache_key, files_json, created_at, generation_id, payload_json) VALUES (?, ?, ?, ?, ?)
            ON CONFLICT(cache_key) DO UPDATE SET
              files_json = excluded.files_json, created_at = excluded.created_at,
-             generation_id = excluded.generation_id`,
+             generation_id = excluded.generation_id, payload_json = excluded.payload_json`,
         )
-        .run(cacheKey, JSON.stringify(files), at, generationId);
+        .run(cacheKey, JSON.stringify(files), at, generationId, payload ? JSON.stringify(payload) : null);
       this.db
         .prepare(
           `UPDATE cache_deletions SET state = 'superseded', error_code = NULL, error_message = NULL,
@@ -1289,9 +1427,9 @@ export class WorkflowStore {
 export function storeWorkflowPlan(
   source: WorkflowSource,
   plan: WorkflowPlan,
-  options: { paths?: MoldeskPaths } = {},
+  options: { paths?: MoldeskPaths; catalog?: WorkflowOperationCatalog } = {},
 ): WorkflowPlanRecord {
-  const store = WorkflowStore.open(options.paths ?? getMoldeskPaths());
+  const store = WorkflowStore.open(options.paths ?? getMoldeskPaths(), options.catalog ? { catalog: options.catalog } : {});
   try {
     return store.recordPlan(source, plan);
   } finally {

@@ -5,12 +5,14 @@
 every declared output collection before returning them. It contains no model-specific code: it does
 not parse IDs, recognize model names, serialize jobs or interpret scientific files.
 
-> **Runner readiness is not workflow-language integration.** This is a core API. It is not a CLI
-> command, and native IDs such as `moldesk/model/boltz@1` are still **rejected in workflow YAML**.
-> The public workflow catalog is still exactly `moldesk/import-structure@1`,
-> `moldesk/structure-analysis@1` and `moldesk/boltz@1`. Nothing here adds full Boltz complex or
-> affinity support, a second model in workflow YAML, or generic tool execution. Execution is local
-> only (a ready Python installation); cloud runs are out of scope.
+> **This is a core API, not a CLI command.** Workflows reach it through the contract-native language
+> version `moldesk.ai/v1alpha2`, where `uses` names an exact registry ID such as
+> `moldesk/model/proteinmpnn@1`. Under the older `moldesk.ai/v1alpha1` language the native IDs are
+> still rejected; it keeps its three operations (`moldesk/import-structure@1`,
+> `moldesk/structure-analysis@1`, `moldesk/boltz@1`). See
+> [workflow-contract-planning.md](workflow-contract-planning.md) for how a workflow plans, approves,
+> stages companions for and executes a native step. Nothing here adds full Boltz complex or affinity
+> support. Execution is local only (a ready Python installation); cloud runs are out of scope.
 
 ## API
 

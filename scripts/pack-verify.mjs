@@ -187,6 +187,60 @@ try {
     throw new Error(`Installed moldesk workflow plan returned an unexpected result: ${JSON.stringify(plan)}`);
   }
 
+  // Both workflow language versions must be discoverable and validate from the installed package.
+  const schemas = run(["workflow", "schema", "--json"]);
+  if (
+    Object.keys(schemas.schemas ?? {}).sort().join() !== "moldesk.ai/v1alpha1,moldesk.ai/v1alpha2" ||
+    schemas.schema?.properties?.apiVersion?.const !== "moldesk.ai/v1alpha1"
+  ) {
+    throw new Error(`Installed moldesk workflow schema did not list both language versions: ${Object.keys(schemas)}`);
+  }
+  const schemaV2 = run(["workflow", "schema", "--api-version", "moldesk.ai/v1alpha2", "--json"]);
+  if (schemaV2.schema?.properties?.apiVersion?.const !== "moldesk.ai/v1alpha2") {
+    throw new Error("Installed moldesk workflow schema --api-version did not select v1alpha2.");
+  }
+  if (JSON.stringify(schemaV2.schemas) !== JSON.stringify(schemas.schemas)) {
+    throw new Error("Installed moldesk workflow schema maps differ between invocations.");
+  }
+  const discovered = schemas.operations.map((operation) => operation.uses);
+  if (discovered.slice(0, 3).join() !== "moldesk/import-structure@1,moldesk/structure-analysis@1,moldesk/boltz@1" || discovered.length !== 10) {
+    throw new Error(`Installed workflow discovery is not three compatibility entries plus seven native ones: ${discovered.join()}`);
+  }
+  if (JSON.stringify(schemas).includes("function")) {
+    // Serialized discovery is data only; a stringified function would show up here.
+    throw new Error("Installed workflow discovery contains executable content.");
+  }
+  const nativeFile = path.join(unrelatedCwd, "verify-native-workflow.yaml");
+  fs.writeFileSync(
+    nativeFile,
+    [
+      "apiVersion: moldesk.ai/v1alpha2",
+      "kind: Workflow",
+      "metadata:",
+      "  name: pack-verify-native",
+      "  version: 0.1.0",
+      "spec:",
+      "  inputs:",
+      "    backbone:",
+      "      value:",
+      "        kind: file",
+      "        semantic: structure",
+      "        formats: [.pdb]",
+      "  execution:",
+      "    backend: local",
+      "  steps:",
+      "    - id: design",
+      "      uses: moldesk/model/proteinmpnn@1",
+      "      with:",
+      "        input: ${inputs.backbone}",
+      "",
+    ].join("\n"),
+  );
+  const nativeValidation = run(["workflow", "validate", nativeFile, "--json"]);
+  if (nativeValidation.status !== "ok" || nativeValidation.apiVersion !== "moldesk.ai/v1alpha2" || nativeValidation.order.join() !== "design") {
+    throw new Error(`Installed moldesk could not validate a native workflow: ${JSON.stringify(nativeValidation)}`);
+  }
+
   // Studio must serve its page and API from the packed CLI without a repo checkout.
   const studio = spawn(cliBin, ["studio", "--workspace", unrelatedCwd, "--no-open", "--json"], {
     cwd: unrelatedCwd,
@@ -306,8 +360,15 @@ try {
       const first = core.operationContractFingerprint(contract);
       if (!/^[0-9a-f]{64}$/.test(first) || first !== core.operationContractFingerprint(contract)) fail(contract.id + " fingerprint is unstable");
     }
-    const legacy = core.workflowOperationCatalog().map((operation) => operation.uses);
-    if (legacy.join() !== "moldesk/import-structure@1,moldesk/structure-analysis@1,moldesk/boltz@1") fail("Legacy workflow catalog changed: " + legacy.join());
+    const discovered = core.workflowOperationCatalog().map((operation) => operation.uses);
+    if (discovered.slice(0, 3).join() !== "moldesk/import-structure@1,moldesk/structure-analysis@1,moldesk/boltz@1") fail("Legacy workflow compatibility entries changed: " + discovered.join());
+    const native = discovered.slice(3);
+    if (native.length !== 7 || native.some((id) => !id.startsWith("moldesk/model/")) || native.join() !== [...native].sort().join()) fail("Native workflow entries changed: " + native.join());
+    if (core.WORKFLOW_API_VERSIONS.join() !== "moldesk.ai/v1alpha1,moldesk.ai/v1alpha2") fail("Workflow API versions changed");
+    for (const version of core.WORKFLOW_API_VERSIONS) {
+      const schema = core.workflowJsonSchema({ apiVersion: version });
+      if (JSON.stringify(JSON.parse(JSON.stringify(schema))) !== JSON.stringify(schema)) fail("Workflow schema is not serializable data");
+    }
     console.log("operation-contracts-ok");
   `;
   const contractOutput = execFileSync("node", ["--input-type=module", "-e", contractProbe], {

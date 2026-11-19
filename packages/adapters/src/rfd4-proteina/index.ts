@@ -4,6 +4,7 @@ import path from "node:path";
 import { MoldeskError } from "@moldesk/registry";
 import { runCommand, type CompanionInputRef } from "@moldesk/runtime";
 import type { InstallContext, ModelAdapterDefinition, ParamDescriptor, RunContext } from "../index.js";
+import { companionOverlay } from "../companion-overlay.js";
 import { collectGlobOutputs } from "../outputs.js";
 import { rfd4ProteinaOperation } from "./operation.js";
 import { companionRefs, fail, readSpec, resolvedSpecJson, specInputs, type ParsedSpec } from "./spec.js";
@@ -142,6 +143,12 @@ function checkReference(specPath: string, file: string): void {
   if (!stat.isFile() || stat.size === 0) fail(`Referenced structure must be a non-empty regular file: ${file}.`);
 }
 
+function checkMappedReference(ref: CompanionInputRef, file: string): void {
+  let stat: fs.Stats;
+  try { stat = fs.statSync(file); } catch { return fail(`Referenced structure is missing: ${ref.sourcePath}.`); }
+  if (!stat.isFile() || stat.size === 0) fail(`Referenced structure must be a non-empty regular file: ${ref.sourcePath}.`);
+}
+
 function stagedMap(context: RunContext, spec: ParsedSpec): Map<string, string> {
   const root = fs.realpathSync(path.dirname(context.inputPath));
   const byId = new Map((context.companionInputs ?? []).map((c) => [c.id, c.path]));
@@ -192,9 +199,15 @@ export const rfd4ProteinaAdapter: ModelAdapterDefinition = {
   resolveParamDefaults() {
     return { seed: crypto.randomInt(0, MAX_SEED + 1) };
   },
-  async validateInput(inputPath) {
+  async validateInput(inputPath, validation) {
     const spec = readSpec(inputPath);
-    for (const file of specInputs(spec)) checkReference(inputPath, file);
+    if (validation?.companionInputs === undefined) {
+      for (const file of specInputs(spec)) checkReference(inputPath, file);
+      return;
+    }
+    const declared = companionRefs(spec);
+    const overlay = companionOverlay(validation, declared.map((ref) => ref.id), (message) => fail(message));
+    for (const ref of declared) checkMappedReference(ref, overlay!.get(ref.id)!);
   },
   async resolveCompanionInputs(inputPath): Promise<CompanionInputRef[]> {
     return companionRefs(readSpec(inputPath));

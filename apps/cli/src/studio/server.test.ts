@@ -330,6 +330,76 @@ describe("Studio server", () => {
   }, 20_000);
 });
 
+const nativeSource = `apiVersion: moldesk.ai/v1alpha2
+kind: Workflow
+metadata:
+  name: native-tools
+  version: "1"
+spec:
+  inputs:
+    structure:
+      value:
+        kind: file
+        semantic: structure
+        formats: [.pdb]
+  execution:
+    backend: local
+  steps:
+    - id: import
+      uses: moldesk/import-structure@1
+      with:
+        file: \${inputs.structure}
+    - id: analyze
+      uses: moldesk/structure-analysis@1
+      needs: [import]
+      with:
+        structure: \${steps.import.outputs.structure}
+`;
+
+describe("Studio with the contract-native language", () => {
+  it("describes descriptor inputs, plans asynchronously, runs and lists collection artifacts", async () => {
+    const validation = await json<{ valid: boolean; apiVersion: string; order: string[]; inputs: Array<{ name: string; inputKind: string; descriptor: { kind: string } }> }>(
+      "/api/validate",
+      { method: "POST", body: JSON.stringify({ source: nativeSource }) },
+    );
+    expect(validation).toMatchObject({ valid: true, apiVersion: "moldesk.ai/v1alpha2", order: ["import", "analyze"] });
+    expect(validation.inputs).toEqual([expect.objectContaining({ name: "structure", inputKind: "path", descriptor: expect.objectContaining({ kind: "file" }) })]);
+
+    const escaped = await json<{ valid: boolean; diagnostics: Array<{ code: string }> }>("/api/plan", {
+      method: "POST",
+      body: JSON.stringify({ source: nativeSource, inputs: { structure: "../outside.pdb" } }),
+    });
+    expect(escaped.valid).toBe(false);
+    expect(escaped.diagnostics.map((d) => d.code)).toContain("WORKFLOW_INPUT_OUTSIDE_WORKSPACE");
+
+    const planned = await json<{ valid: boolean; plan: { planId: string; schemaVersion: number; steps: Array<{ id: string; outputs: Array<{ name: string }> }> } }>("/api/plan", {
+      method: "POST",
+      body: JSON.stringify({ source: nativeSource, inputs: { structure: "1CRN.pdb" } }),
+    });
+    expect(planned.valid).toBe(true);
+    expect(planned.plan.schemaVersion).toBe(2);
+
+    const { approval } = await approveWorkflowPlan(planned.plan.planId, { paths, confirm: () => true });
+    const started = await json<{ runId: string }>("/api/runs", {
+      method: "POST",
+      body: JSON.stringify({ approvalId: approval.approvalId, planId: planned.plan.planId }),
+    });
+    const snapshot = await waitTerminal(started.runId);
+    expect(snapshot.runStatus).toBe("succeeded");
+    expect(snapshot.artifacts.map((a: { outputName: string; outputIndex: number }) => [a.outputName, a.outputIndex])).toEqual([
+      ["structure", 0],
+      ["report", 0],
+    ]);
+    const structure = snapshot.artifacts.find((a: { outputName: string }) => a.outputName === "structure");
+    const download = await call(`/api/runs/${started.runId}/artifacts/${encodeURIComponent(structure.id)}`);
+    expect(download.status).toBe(200);
+    expect(download.headers.get("content-disposition")).not.toContain("..");
+    const report = snapshot.artifacts.find((a: { outputName: string }) => a.outputName === "report");
+    const reportResponse = await call(`/api/runs/${started.runId}/artifacts/${encodeURIComponent(report.id)}`);
+    expect(reportResponse.headers.get("content-type")).toContain("application/json");
+  }, 30_000);
+});
+
 describe("Studio server hardening", () => {
   it("listens on 127.0.0.1 only", () => {
     const address = studio.server.address() as { address: string };

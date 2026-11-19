@@ -13,7 +13,7 @@ import {
 import { MoldeskError } from "./errors.js";
 import { digest, sha256File } from "./hash.js";
 import { generateRunReport } from "./run-report.js";
-import type { RunModelResult, RunRecord } from "./run.js";
+import type { RunCompanionExpectation, RunModelResult, RunRecord } from "./run.js";
 import { VERSION } from "./version.js";
 
 export function toErrorInfo(error: unknown, fallbackCode: string): { code: string; message: string } {
@@ -95,6 +95,8 @@ export interface CreateRunSnapshotParams {
   signal?: AbortSignal;
   /** Identity the copied primary input must have. Checked on the stored bytes, before companions. */
   expectedInput?: { readonly sha256: string; readonly sizeBytes: number };
+  /** Frozen companion set; staged from the managed paths and verified on the copied bytes. */
+  expectedCompanionInputs?: readonly RunCompanionExpectation[];
 }
 
 export type RunSnapshot =
@@ -162,10 +164,37 @@ export async function createRunSnapshot(params: CreateRunSnapshotParams): Promis
     // protein PDB + ligand file) declare them via `resolveCompanionInputs`, given the
     // *original* (pre-copy) resolved job path so relative references resolve against
     // where the job file actually lives. Absent means unchanged single-file behavior.
-    const companionRefs = await adapter.resolveCompanionInputs?.(resolvedInputPath) ?? [];
-    const stagedCompanions = companionRefs.length > 0
-      ? stageCompanionInputs({ jobFilePath: resolvedInputPath, refs: companionRefs, inputDir: dirs.inputDir })
-      : [];
+    let stagedCompanions: ReturnType<typeof stageCompanionInputs>;
+    if (params.expectedCompanionInputs) {
+      // Guarded: close the preflight/copy race by re-reading the declarations from the COPIED primary,
+      // then stage from the verified managed files (never rediscover an original-workspace path).
+      const expected = params.expectedCompanionInputs;
+      assertDeclarationsMatch((await adapter.resolveCompanionInputs?.(storedInputPath)) ?? [], expected);
+      stagedCompanions = [];
+      for (const entry of expected) {
+        const [staged] = stageCompanionInputs({
+          jobFilePath: storedInputPath,
+          refs: [{ id: entry.id, sourcePath: entry.path }],
+          inputDir: dirs.inputDir,
+          allowedRoot: entry.root,
+        });
+        stagedCompanions.push(staged!);
+        const copiedSha = await sha256File(staged!.storedPath);
+        const copiedSize = fs.statSync(staged!.storedPath).size;
+        if (copiedSha !== entry.sha256 || copiedSize !== entry.sizeBytes) {
+          throw new MoldeskError({
+            code: "RUN_COMPANION_INPUT_CHANGED",
+            message: `Companion "${entry.id}" changed while it was copied; the snapshot does not match the approved identity.`,
+            remediation: "Plan and approve the workflow again with the current companion files.",
+          });
+        }
+      }
+    } else {
+      const companionRefs = await adapter.resolveCompanionInputs?.(resolvedInputPath) ?? [];
+      stagedCompanions = companionRefs.length > 0
+        ? stageCompanionInputs({ jobFilePath: resolvedInputPath, refs: companionRefs, inputDir: dirs.inputDir })
+        : [];
+    }
     for (const staged of stagedCompanions) {
       inputRecords.push({
         originalPath: staged.originalPath,
@@ -266,4 +295,24 @@ export async function finalizeRun(params: FinalizeRunParams): Promise<RunModelRe
   }
 
   return result;
+}
+
+export function companionChanged(message: string): MoldeskError {
+  return new MoldeskError({ code: "RUN_COMPANION_INPUT_CHANGED", message, remediation: "Plan and approve the workflow again with the current companion files." });
+}
+
+export function assertDeclarationsMatch(
+  declared: readonly { id: string; sourcePath: string }[],
+  expected: readonly RunCompanionExpectation[],
+): void {
+  const byId = new Map(declared.map((ref) => [ref.id, ref.sourcePath]));
+  if (byId.size !== declared.length) throw companionChanged("The job declares a companion ID more than once.");
+  const wanted = new Map(expected.map((entry) => [entry.id, entry.declaredSourcePath]));
+  for (const [id, source] of byId) {
+    if (!wanted.has(id)) throw companionChanged(`The job declares companion "${id}", which was not approved.`);
+    if (wanted.get(id) !== source) throw companionChanged(`Companion "${id}" is declared at a different path than approved.`);
+  }
+  for (const id of wanted.keys()) {
+    if (!byId.has(id)) throw companionChanged(`Approved companion "${id}" is no longer declared by the job.`);
+  }
 }

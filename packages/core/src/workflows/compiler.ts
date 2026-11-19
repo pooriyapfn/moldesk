@@ -1,26 +1,38 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { listAvailableModels } from "@moldesk/registry";
+import { listAvailableModels, type ModelManifestV1 } from "@moldesk/registry";
 import { getMoldeskPaths, isWithinRoot, type MoldeskPaths } from "@moldesk/runtime";
 import { readStructureInput } from "../analysis/structure-input.js";
 import { MoldeskError } from "../errors.js";
 import { digest, sha256Text } from "../hash.js";
 import { listInstalledModels } from "../install-state.js";
+import type { OperationContract, OperationValueDescriptor } from "@moldesk/adapters";
+import { validateProvidedOperationParameters } from "../operations/parameters.js";
 import {
-  getWorkflowOperation,
+  WORKFLOW_OPERATIONS,
+  defaultWorkflowOperationCatalog,
   normalizeProteinSequence,
+  type WorkflowOperation,
+  type WorkflowOperationCatalog,
   type WorkflowOperationId,
+  type WorkflowPresetBinding,
   type WorkflowValueType,
+  type WorkflowVersionPorts,
 } from "./operations.js";
 import {
   parseWorkflowDocument,
   parseWorkflowReference,
+  type WorkflowAnyDocument,
   type WorkflowDiagnostic,
   type WorkflowDocument,
+  type WorkflowDocumentV2,
   type WorkflowParseResult,
   type WorkflowReference,
 } from "./schema.js";
+import { checkAssignable, type WorkflowCardinality } from "./typing.js";
+import type { WorkflowImplementationIdentity } from "./implementation-identity.js";
+import { WORKFLOW_API_VERSION_V1ALPHA2, operationVersion, type WorkflowApiVersion } from "./versions.js";
 
 export const WORKFLOW_PLAN_SCHEMA_VERSION = 1;
 
@@ -51,12 +63,63 @@ export interface WorkflowPlanStep {
  */
 export type WorkflowSource = string | Uint8Array;
 
+/** A `v1alpha2` binding: the producer's descriptor and cardinality are proven assignable. */
+export interface WorkflowPlanBindingV2 {
+  input: string;
+  value: OperationValueDescriptor;
+  source: WorkflowReference;
+}
+
+/** Output collection of a `v1alpha2` step, derived from its resolved contract. */
+export interface WorkflowPlanOutputV2 {
+  name: string;
+  value: OperationValueDescriptor;
+  minItems: number;
+  maxItems?: number;
+}
+
+/** A `v1alpha2` step resolved against the catalog (no filesystem, installation or hook access). */
+export interface WorkflowPlanStepV2 {
+  id: string;
+  uses: string;
+  operationVersion: number;
+  needs: string[];
+  mode: "tool" | "native-model" | "preset";
+  contract: OperationContract;
+  operationContractFingerprint: string;
+  preset?: WorkflowPresetBinding;
+  ports: WorkflowVersionPorts;
+  bindings: WorkflowPlanBindingV2[];
+  outputs: WorkflowPlanOutputV2[];
+  /** Present on planned steps: the core/tool implementation identity. */
+  implementation?: WorkflowImplementationIdentity;
+  parameters: {
+    /** Supplied strings, verbatim. */
+    supplied: Record<string, string>;
+    /** Known effective values (supplied coerced, static defaults not overridable by a hook). */
+    staticValues: Record<string, unknown>;
+    /** Sorted names decided only at execution preflight. */
+    deferred: string[];
+  };
+}
+
+export interface ValidateWorkflowOptions {
+  /** Injected operation catalog; defaults to the bundled one. No fallback on a miss. */
+  catalog?: WorkflowOperationCatalog;
+}
+
 export interface WorkflowCompileResult {
   valid: boolean;
   diagnostics: WorkflowDiagnostic[];
+  apiVersion?: WorkflowApiVersion;
+  /** The parsed `v1alpha1` document. */
   workflow?: WorkflowDocument;
-  /** Steps in execution order. Empty when validation fails. */
+  /** The parsed `v1alpha2` document. */
+  workflowV2?: WorkflowDocumentV2;
+  /** Steps in execution order for `v1alpha1`. Empty when validation fails or the document is `v1alpha2`. */
   steps: WorkflowPlanStep[];
+  /** Steps in execution order for `v1alpha2`. */
+  stepsV2?: WorkflowPlanStepV2[];
   edges: WorkflowPlanEdge[];
   /** Source position lookup for later planning diagnostics. Not serialized. */
   positionOf?: WorkflowParseResult["positionOf"];
@@ -97,7 +160,55 @@ export interface WorkflowStepRequirement {
   model?: WorkflowModelRequirement;
 }
 
-export interface WorkflowPlan {
+/** Resolved external input of a shape-2 plan: carries its full shared descriptor. */
+export interface WorkflowResolvedInputV2 {
+  descriptor: OperationValueDescriptor;
+  /** Normalized sequence, canonical JSON text, or the canonical absolute path of a file. */
+  value: string;
+  sizeBytes: number;
+  sha256: string;
+  /** Files only: original basename and lower-case dotted extension. */
+  fileName?: string;
+  extension?: string;
+}
+
+export interface WorkflowCompanionFileV2 {
+  id: string;
+  declaredSourcePath: string;
+  sourcePath: string;
+  fileName: string;
+  sha256: string;
+  sizeBytes: number;
+}
+
+/** Companion inventory for one consuming step input; never merged across steps by path. */
+export interface WorkflowStepCompanionsV2 {
+  stepId: string;
+  port: string;
+  discovery: "none" | "adapter-hook";
+  files: WorkflowCompanionFileV2[];
+}
+
+export const WORKFLOW_PLAN_SCHEMA_VERSION_V2 = 2;
+
+/** Shape-2 plan for shared-contract-native steps. Distinct from the YAML API version, `@N` and SQLite versions. */
+export interface WorkflowPlanV2 {
+  schemaVersion: typeof WORKFLOW_PLAN_SCHEMA_VERSION_V2;
+  apiVersion: WorkflowApiVersion;
+  execution: { backend: "local"; cache: boolean; max_parallel: 1 };
+  workflowSha256: string;
+  /** Canonical digest of the full body (source hash, inputs with paths, steps with contract snapshots, companions, requirements). */
+  planId: string;
+  inputs: Record<string, WorkflowResolvedInputV2>;
+  steps: WorkflowPlanStepV2[];
+  edges: WorkflowPlanEdge[];
+  requirements: WorkflowStepRequirement[];
+  companions: WorkflowStepCompanionsV2[];
+  diagnostics: WorkflowDiagnostic[];
+}
+
+/** Shape-1 plan (legacy language). Its meaning never changes. */
+export interface WorkflowPlanV1 {
   schemaVersion: typeof WORKFLOW_PLAN_SCHEMA_VERSION;
   workflowSha256: string;
   /**
@@ -115,6 +226,9 @@ export interface WorkflowPlan {
   diagnostics: WorkflowDiagnostic[];
 }
 
+/** A stored or freshly computed plan, discriminated by `schemaVersion`. */
+export type WorkflowPlan = WorkflowPlanV1 | WorkflowPlanV2;
+
 export interface PlanWorkflowOptions {
   /** External input values by declaration name. */
   inputs?: Record<string, string>;
@@ -123,6 +237,10 @@ export interface PlanWorkflowOptions {
   /** Confinement boundary for file inputs. Relative inputs resolve against it. */
   workspaceRoot?: string;
   paths?: MoldeskPaths;
+  /** Injected operation catalog; defaults to the bundled one. */
+  catalog?: WorkflowOperationCatalog;
+  /** Manifests used to resolve installations; defaults to the bundled catalog. */
+  manifests?: readonly ModelManifestV1[];
 }
 
 export interface WorkflowPlanResult {
@@ -172,42 +290,17 @@ function withPositions(
   );
 }
 
-function operationVersion(uses: string): number {
-  const match = /@(\d+)$/.exec(uses);
-  return match ? Number(match[1]) : 1;
-}
 
-/**
- * Resolves the DAG, typed bindings, and operation ports. This only needs the
- * workflow bytes: no file or installation access, and no runner calls.
- */
-export function validateWorkflow(source: WorkflowSource): WorkflowCompileResult {
-  const decoded = decodeWorkflowSource(source);
-  if (decoded.malformedUtf8 || decoded.text === undefined) {
-    return {
-      valid: false,
-      diagnostics: [
-        {
-          code: "WORKFLOW_INVALID_UTF8",
-          message: "The workflow source is not valid UTF-8.",
-          path: "source",
-        },
-      ],
-      steps: [],
-      edges: [],
-    };
-  }
-  const parsed = parseWorkflowDocument(decoded.text);
-  if (!parsed.valid || !parsed.workflow) {
-    return { valid: false, diagnostics: parsed.diagnostics, steps: [], edges: [] };
-  }
+type AnyStep = { id: string; needs: string[] };
 
-  const workflow = parsed.workflow;
-  const diagnostics: WorkflowDiagnostic[] = [];
+/** Duplicate-ID, dependency and self-dependency checks shared by both language versions. */
+function collectDependencies(
+  steps: readonly AnyStep[],
+  diagnostics: WorkflowDiagnostic[],
+): { indexById: Map<string, number>; duplicateIds: boolean; edges: WorkflowPlanEdge[] } {
   const indexById = new Map<string, number>();
   let duplicateIds = false;
-
-  workflow.spec.steps.forEach((step, index) => {
+  steps.forEach((step, index) => {
     const fieldPath = `spec.steps[${index}].id`;
     if (indexById.has(step.id)) {
       duplicateIds = true;
@@ -216,13 +309,9 @@ export function validateWorkflow(source: WorkflowSource): WorkflowCompileResult 
     }
     indexById.set(step.id, index);
   });
-
   const edges: WorkflowPlanEdge[] = [];
-  const bindingsByIndex = new Map<number, WorkflowPlanBinding[]>();
-
-  workflow.spec.steps.forEach((step, index) => {
+  steps.forEach((step, index) => {
     const stepPath = `spec.steps[${index}]`;
-
     const seenNeeds = new Set<string>();
     step.needs.forEach((need, needIndex) => {
       const needPath = `${stepPath}.needs[${needIndex}]`;
@@ -246,12 +335,58 @@ export function validateWorkflow(source: WorkflowSource): WorkflowCompileResult 
       }
       edges.push({ from: need, to: step.id });
     });
+  });
+  return { indexById, duplicateIds, edges };
+}
 
-    const operation = getWorkflowOperation(step.uses);
+/**
+ * Resolves the DAG, typed bindings, and operation ports for either language version. This only needs
+ * the workflow bytes and the operation catalog: no file or installation access, no runner or adapter
+ * hook calls, no default resolution.
+ */
+export function validateWorkflow(source: WorkflowSource, options: ValidateWorkflowOptions = {}): WorkflowCompileResult {
+  const decoded = decodeWorkflowSource(source);
+  if (decoded.malformedUtf8 || decoded.text === undefined) {
+    return {
+      valid: false,
+      diagnostics: [
+        {
+          code: "WORKFLOW_INVALID_UTF8",
+          message: "The workflow source is not valid UTF-8.",
+          path: "source",
+        },
+      ],
+      steps: [],
+      edges: [],
+    };
+  }
+  const catalog = options.catalog ?? defaultWorkflowOperationCatalog();
+  const parsed = parseWorkflowDocument(decoded.text, { catalog });
+  if (!parsed.valid || !parsed.document) {
+    return { valid: false, diagnostics: parsed.diagnostics, steps: [], edges: [] };
+  }
+  if (parsed.workflowV2) return validateV2(parsed, parsed.workflowV2, catalog);
+  return validateV1(parsed, parsed.workflow!, catalog);
+}
+
+function validateV1(
+  parsed: WorkflowParseResult,
+  workflow: WorkflowDocument,
+  catalog: WorkflowOperationCatalog,
+): WorkflowCompileResult {
+  const diagnostics: WorkflowDiagnostic[] = [];
+  const apiVersion = workflow.apiVersion as WorkflowApiVersion;
+  const { indexById, duplicateIds, edges } = collectDependencies(workflow.spec.steps, diagnostics);
+  const bindingsByIndex = new Map<number, WorkflowPlanBinding[]>();
+
+  workflow.spec.steps.forEach((step, index) => {
+    const stepPath = `spec.steps[${index}]`;
+    const operation = catalog.resolve(step.uses, apiVersion);
     if (!operation) return;
+    const ports = operation.ports[apiVersion]!;
 
     const bindings: WorkflowPlanBinding[] = [];
-    for (const port of operation.inputs) {
+    for (const port of ports.inputs) {
       const fieldPath = `${stepPath}.with.${port.name}`;
       const reference = parseWorkflowReference(step.with[port.name] ?? "");
       if (!reference) {
@@ -294,11 +429,11 @@ export function validateWorkflow(source: WorkflowSource): WorkflowCompileResult 
         }
       }
 
-      if (actualType !== undefined && actualType !== port.type) {
+      if (actualType !== undefined && actualType !== port.legacyType) {
         report(
           diagnostics,
           "WORKFLOW_TYPE_MISMATCH",
-          `Binding for "${step.id}.${port.name}" expects ${port.type}, received ${actualType}.`,
+          `Binding for "${step.id}.${port.name}" expects ${port.legacyType}, received ${actualType}.`,
           fieldPath,
         );
         continue;
@@ -307,58 +442,174 @@ export function validateWorkflow(source: WorkflowSource): WorkflowCompileResult 
     }
     bindingsByIndex.set(index, bindings);
 
-    for (const output of operation.outputs) {
-      if (step.outputs[output.name] !== output.type) {
+    for (const output of ports.outputs) {
+      if (step.outputs[output.name] !== output.legacyType) {
         report(
           diagnostics,
           "WORKFLOW_TYPE_MISMATCH",
-          `Output "${step.id}.${output.name}" must be declared as ${output.type}.`,
+          `Output "${step.id}.${output.name}" must be declared as ${output.legacyType}.`,
           `${stepPath}.outputs.${output.name}`,
         );
       }
     }
   });
 
-  let order: string[] | undefined;
-  if (!duplicateIds) {
-    const sorted = topologicalOrder(workflow, edges);
-    order = sorted.order;
-    if (!order) {
-      for (const stepId of sorted.blocked) {
-        report(
-          diagnostics,
-          "WORKFLOW_CYCLE",
-          `Step "${stepId}" is blocked by a dependency cycle.`,
-          `spec.steps[${indexById.get(stepId)}].needs`,
-        );
-      }
-    }
-  }
-
+  const order = orderOrReport(workflow, edges, indexById, duplicateIds, diagnostics);
   if (diagnostics.length > 0 || !order) {
-    return { valid: false, diagnostics: withPositions(diagnostics, parsed.positionOf), workflow, steps: [], edges: [] };
+    return { valid: false, diagnostics: withPositions(diagnostics, parsed.positionOf), apiVersion, workflow, steps: [], edges: [] };
   }
 
   const steps = order.map((id) => {
     const index = indexById.get(id)!;
     const step = workflow.spec.steps[index]!;
-    const operation = getWorkflowOperation(step.uses)!;
+    const operation = catalog.resolve(step.uses, apiVersion)!;
     return {
       id: step.id,
       uses: step.uses,
       operationVersion: operationVersion(step.uses),
       needs: [...step.needs],
       bindings: bindingsByIndex.get(index) ?? [],
-      outputs: operation.outputs.map((output) => ({ name: output.name, type: output.type })),
+      outputs: operation.ports[apiVersion]!.outputs.map((output) => ({ name: output.name, type: output.legacyType! })),
     };
   });
 
-  return { valid: true, diagnostics, workflow, steps, edges, positionOf: parsed.positionOf };
+  return { valid: true, diagnostics, apiVersion, workflow, steps, edges, positionOf: parsed.positionOf };
+}
+
+function validateV2(
+  parsed: WorkflowParseResult,
+  workflow: WorkflowDocumentV2,
+  catalog: WorkflowOperationCatalog,
+): WorkflowCompileResult {
+  const diagnostics: WorkflowDiagnostic[] = [];
+  const apiVersion = WORKFLOW_API_VERSION_V1ALPHA2;
+  const { indexById, duplicateIds, edges } = collectDependencies(workflow.spec.steps, diagnostics);
+  const resolvedByIndex = new Map<number, WorkflowPlanStepV2>();
+
+  workflow.spec.steps.forEach((step, index) => {
+    const stepPath = `spec.steps[${index}]`;
+    const operation = catalog.resolve(step.uses, apiVersion);
+    if (!operation) return;
+    const ports = operation.ports[apiVersion]!;
+
+    const bindings: WorkflowPlanBindingV2[] = [];
+    for (const port of ports.inputs) {
+      const fieldPath = `${stepPath}.with.${port.name}`;
+      if (step.with[port.name] === undefined) continue; // absent optional port
+      const reference = parseWorkflowReference(step.with[port.name]!);
+      if (!reference) {
+        report(diagnostics, "WORKFLOW_INVALID_REFERENCE", `Invalid binding for "with.${port.name}".`, fieldPath);
+        continue;
+      }
+
+      let producer: OperationValueDescriptor | undefined;
+      let cardinality: WorkflowCardinality | undefined;
+      if (reference.kind === "input") {
+        const declaration = workflow.spec.inputs[reference.name];
+        if (!declaration) {
+          report(diagnostics, "WORKFLOW_UNKNOWN_INPUT", `Unknown workflow input "${reference.name}".`, fieldPath);
+        } else {
+          producer = declaration.value;
+        }
+      } else {
+        const target = indexById.get(reference.stepId);
+        if (target === undefined) {
+          report(diagnostics, "WORKFLOW_UNKNOWN_STEP", `Unknown producer step "${reference.stepId}".`, fieldPath);
+        } else {
+          const targetStep = workflow.spec.steps[target]!;
+          const targetOp = catalog.resolve(targetStep.uses, apiVersion);
+          const output = targetOp?.ports[apiVersion]!.outputs.find((candidate) => candidate.name === reference.output);
+          if (targetOp && !output) {
+            report(
+              diagnostics,
+              "WORKFLOW_UNKNOWN_OUTPUT",
+              `Step "${reference.stepId}" has no output "${reference.output}".`,
+              fieldPath,
+            );
+          } else if (output) {
+            producer = output.value;
+            cardinality = { minItems: output.minItems, ...(output.maxItems !== undefined ? { maxItems: output.maxItems } : {}) };
+          }
+          if (!step.needs.includes(reference.stepId)) {
+            report(
+              diagnostics,
+              "WORKFLOW_UNDECLARED_DEPENDENCY",
+              `Step "${step.id}" references "${reference.stepId}" but does not list it in needs.`,
+              fieldPath,
+            );
+          }
+        }
+      }
+
+      if (producer !== undefined) {
+        const mismatches = checkAssignable(producer, port.value, cardinality);
+        if (mismatches.length > 0) {
+          report(
+            diagnostics,
+            "WORKFLOW_TYPE_MISMATCH",
+            `Binding for "${step.id}.${port.name}" is not assignable: ${mismatches.map((m) => m.message).join(" ")}`,
+            fieldPath,
+          );
+          continue;
+        }
+        bindings.push({ input: port.name, value: producer, source: reference });
+      }
+    }
+
+    const provided = validateProvidedOperationParameters(operation.contract, step.parameters);
+    for (const error of provided.errors) {
+      report(
+        diagnostics,
+        "WORKFLOW_INVALID_PARAMETER",
+        error.message,
+        error.name !== undefined ? `${stepPath}.parameters.${error.name}` : `${stepPath}.parameters`,
+      );
+    }
+
+    resolvedByIndex.set(index, {
+      id: step.id,
+      uses: step.uses,
+      operationVersion: operationVersion(step.uses),
+      needs: [...step.needs],
+      mode: operation.mode,
+      contract: operation.contract,
+      operationContractFingerprint: operation.operationContractFingerprint,
+      ...(operation.preset ? { preset: operation.preset } : {}),
+      ports,
+      bindings,
+      outputs: ports.outputs.map((output) => ({ ...output })),
+      parameters: { supplied: provided.supplied, staticValues: provided.staticValues, deferred: provided.unresolved },
+    });
+  });
+
+  const order = orderOrReport(workflow, edges, indexById, duplicateIds, diagnostics);
+  if (diagnostics.length > 0 || !order) {
+    return { valid: false, diagnostics: withPositions(diagnostics, parsed.positionOf), apiVersion, workflowV2: workflow, steps: [], edges: [] };
+  }
+  const stepsV2 = order.map((id) => resolvedByIndex.get(indexById.get(id)!)!);
+  return { valid: true, diagnostics, apiVersion, workflowV2: workflow, steps: [], stepsV2, edges, positionOf: parsed.positionOf };
+}
+
+function orderOrReport(
+  workflow: { spec: { steps: readonly AnyStep[] } },
+  edges: WorkflowPlanEdge[],
+  indexById: Map<string, number>,
+  duplicateIds: boolean,
+  diagnostics: WorkflowDiagnostic[],
+): string[] | undefined {
+  if (duplicateIds) return undefined;
+  const sorted = topologicalOrder(workflow, edges);
+  if (!sorted.order) {
+    for (const stepId of sorted.blocked) {
+      report(diagnostics, "WORKFLOW_CYCLE", `Step "${stepId}" is blocked by a dependency cycle.`, `spec.steps[${indexById.get(stepId)}].needs`);
+    }
+  }
+  return sorted.order;
 }
 
 /** Kahn's algorithm with declaration order as the ready-list tie breaker. */
 function topologicalOrder(
-  workflow: WorkflowDocument,
+  workflow: { spec: { steps: readonly AnyStep[] } },
   edges: WorkflowPlanEdge[],
 ): { order?: string[]; blocked: string[] } {
   const indexById = new Map(workflow.spec.steps.map((step, index) => [step.id, index]));
@@ -489,9 +740,10 @@ export function resolveWorkflowModelRequirement(
   modelName: string,
   paths: MoldeskPaths = getMoldeskPaths(),
   fieldPath = "spec.steps",
+  manifests: readonly ModelManifestV1[] = listAvailableModels(),
 ): { requirement?: WorkflowModelRequirement; diagnostics: WorkflowDiagnostic[] } {
   const diagnostics: WorkflowDiagnostic[] = [];
-  const manifest = listAvailableModels().find((entry) => entry.name === modelName);
+  const manifest = manifests.find((entry) => entry.name === modelName);
   if (!manifest) {
     report(
       diagnostics,
@@ -564,8 +816,28 @@ function canonicalize(value: unknown): unknown {
   return value;
 }
 
-export function planWorkflow(source: WorkflowSource, options: PlanWorkflowOptions = {}): WorkflowPlanResult {
-  const compiled = validateWorkflow(source);
+/**
+ * Plans a workflow. Asynchronous because adapter validation and companion discovery are async;
+ * callers must await it. `submitWorkflowRun`/`startWorkflowRun` stay synchronous and consume the
+ * already-resolved plan.
+ */
+export async function planWorkflow(source: WorkflowSource, options: PlanWorkflowOptions = {}): Promise<WorkflowPlanResult> {
+  const catalog = options.catalog ?? defaultWorkflowOperationCatalog();
+  const compiled = validateWorkflow(source, { catalog });
+  if (compiled.valid && compiled.workflowV2) {
+    const { planWorkflowV2 } = await import("./planning-v2.js");
+    return planWorkflowV2(
+      source,
+      compiled,
+      options,
+      {
+        requirement: (name, fieldPath, manifests) => resolveWorkflowModelRequirement(name, options.paths, fieldPath, manifests),
+        positions: (items) => withPositions(items, compiled.positionOf),
+        sourceSha256,
+      },
+      catalog.adapters,
+    );
+  }
   if (!compiled.valid || !compiled.workflow) {
     return { valid: false, diagnostics: compiled.diagnostics };
   }
@@ -598,7 +870,7 @@ export function planWorkflow(source: WorkflowSource, options: PlanWorkflowOption
 
   const requirements: WorkflowStepRequirement[] = [];
   for (const step of compiled.steps) {
-    const operation = getWorkflowOperation(step.uses)!;
+    const operation = (WORKFLOW_OPERATIONS as Record<string, WorkflowOperation>)[step.uses]!;
     const declarationIndex = workflow.spec.steps.findIndex((entry) => entry.id === step.id);
     const requirement: WorkflowStepRequirement = {
       stepId: step.id,

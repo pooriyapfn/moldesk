@@ -59,11 +59,12 @@ describe("workflow examples", () => {
 
   it("exposes the same ports through discovery", () => {
     const catalog = workflowOperationCatalog();
-    expect(catalog.map((operation) => operation.uses)).toEqual(WORKFLOW_OPERATION_IDS);
-    for (const operation of catalog) {
+    expect(catalog.slice(0, 3).map((operation) => operation.uses)).toEqual(WORKFLOW_OPERATION_IDS);
+    expect(catalog).toHaveLength(10);
+    for (const operation of catalog.slice(0, 3)) {
       expect(operation.backend).toBe("local");
-      expect(operation.inputs.length).toBeGreaterThan(0);
-      expect(operation.outputs.length).toBeGreaterThan(0);
+      expect(operation.inputs!.length).toBeGreaterThan(0);
+      expect(operation.outputs!.length).toBeGreaterThan(0);
     }
     expect(WORKFLOW_OPERATIONS["moldesk/import-structure@1"].inputs[0].formats).toEqual(STRUCTURE_EXTENSIONS);
     const schema = workflowJsonSchema();
@@ -253,5 +254,90 @@ describe("single-chain prediction binding", () => {
     expect(() => normalizeProteinSequence(value)).toThrow(
       expect.objectContaining({ code: "INVALID_PROTEIN_SEQUENCE" }),
     );
+  });
+});
+describe("moldesk.ai/v1alpha2 documents", () => {
+  const v2 = (extra = "", stepExtra = "") => `apiVersion: moldesk.ai/v1alpha2
+kind: Workflow
+metadata:
+  name: native-proteinmpnn
+  version: "1"
+spec:
+  inputs:
+    backbone:
+      value:
+        kind: file
+        semantic: structure
+        formats: [.pdb]
+      required: true
+  execution:
+    backend: local
+    cache: true
+    max_parallel: 1
+  steps:
+    - id: design
+      uses: moldesk/model/proteinmpnn@1
+      with:
+        input: \${inputs.backbone}
+      parameters:
+        num_seq_per_target: "2"
+${stepExtra}${extra}`;
+
+  it("parses a native document with normalized defaults", () => {
+    const result = parseWorkflowDocument(v2());
+    expect(result.valid).toBe(true);
+    expect(result.workflowV2?.spec.steps[0]).toEqual({
+      id: "design",
+      uses: "moldesk/model/proteinmpnn@1",
+      with: { input: "${inputs.backbone}" },
+      parameters: { num_seq_per_target: "2" },
+      needs: [],
+    });
+    expect(result.workflowV2?.spec.inputs["backbone"]?.required).toBe(true);
+    expect(result.workflow).toBeUndefined();
+  });
+
+  const codes = (source: string) => parseWorkflowDocument(source).diagnostics.map((d) => d.code);
+
+  it("rejects outputs, unknown parameters, nonstring parameters and unknown ports", () => {
+    expect(codes(v2("", "      outputs:\n        x: json\n"))).toContain("WORKFLOW_UNKNOWN_FIELD");
+    expect(codes(v2().replace("num_seq_per_target", "nope"))).toContain("WORKFLOW_UNKNOWN_FIELD");
+    expect(codes(v2().replace('"2"', "2"))).toContain("WORKFLOW_INVALID_VALUE");
+    expect(codes(v2().replace("input:", "other:"))).not.toEqual([]);
+  });
+
+  it("does not accept native IDs in v1alpha1 or the alias in v1alpha2", () => {
+    expect(parseWorkflowDocument(v2().replace("v1alpha2", "v1alpha1")).valid).toBe(false);
+    const alias = v2().replace("moldesk/model/proteinmpnn@1", "moldesk/boltz@1");
+    expect(parseWorkflowDocument(alias).valid).toBe(false);
+  });
+
+  it("rejects forbidden keys nested under declarations and parameters", () => {
+    const hostile = v2().replace("backbone:", "backbone:\n      __proto__: {}");
+    expect(codes(hostile)).toContain("WORKFLOW_FORBIDDEN_KEY");
+    const param = v2().replace('num_seq_per_target: "2"', 'num_seq_per_target: "2"\n        constructor: "x"');
+    expect(codes(param)).toContain("WORKFLOW_FORBIDDEN_KEY");
+  });
+
+  it("returns detached schemas per version and never shares stale enums across catalogs", async () => {
+    const { createWorkflowOperationCatalog } = await import("./operations.js");
+    const { createOperationRegistry } = await import("../operations/registry.js");
+    const { adapterCatalog } = await import("@moldesk/adapters");
+    const { listAvailableModels } = await import("@moldesk/registry");
+    const a = workflowJsonSchema({ apiVersion: "moldesk.ai/v1alpha2" });
+    (a["title"] as unknown) = "mutated";
+    expect(workflowJsonSchema({ apiVersion: "moldesk.ai/v1alpha2" })["title"]).toBe("MoleculeDesk Workflow");
+    expect(JSON.stringify(a)).toContain("moldesk/model/boltz@1");
+    expect(JSON.stringify(workflowJsonSchema())).not.toContain("moldesk/model/boltz@1");
+
+    const adapters = { proteinmpnn: adapterCatalog["proteinmpnn"]! };
+    const small = createWorkflowOperationCatalog({
+      registry: createOperationRegistry({ manifests: listAvailableModels().filter((m) => m.name === "proteinmpnn"), adapters }),
+      adapters,
+    });
+    expect(parseWorkflowDocument(v2(), { catalog: small }).valid).toBe(true);
+    expect(parseWorkflowDocument(v2().replace("model/proteinmpnn@1", "model/boltz@1"), { catalog: small }).valid).toBe(false);
+    // The default catalog knows native Boltz, so the same text is valid there.
+    expect(parseWorkflowDocument(v2().replace("model/proteinmpnn@1", "model/boltz@1").replace("num_seq_per_target", "diffusion_samples")).valid).toBe(true);
   });
 });

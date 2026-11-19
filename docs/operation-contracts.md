@@ -8,10 +8,13 @@ tool integrations will consume.
 > today. The generic native runner (`runModelOperation`, see
 > [generic-model-runner.md](generic-model-runner.md)) can run any native model contract from core, and
 > the workflow executor now reads each operation's shared **policies** (cache mode and interrupted
-> attempt handling). The workflow engine itself still has its own three-operation catalog
-> (`moldesk/import-structure@1`, `moldesk/structure-analysis@1`, `moldesk/boltz@1`), which stays
-> separate until the workflow migration (architecture step 3). Workflow YAML does **not** accept the
-> native model IDs below.
+> attempt handling). Workflow YAML accepts these contracts by version: `moldesk.ai/v1alpha2` takes
+> every registered contract ID (the two CPU tools plus the seven native model IDs below)
+> and derives ports, parameters and output collections from the contract; `moldesk.ai/v1alpha1`
+> keeps its historical three operations (`moldesk/import-structure@1`,
+> `moldesk/structure-analysis@1`, `moldesk/boltz@1`) and still rejects native model IDs. The contract
+> registry owns the shared metadata for both; see
+> [workflow-contract-planning.md](workflow-contract-planning.md).
 
 ## IDs and versions
 
@@ -95,8 +98,8 @@ its fingerprint:
 
 - `presets`: compatibility integrations such as the legacy workflow operation `moldesk/boltz@1`
   (inline inputs, fixed string parameters, one projection per workflow output, and a pure
-  `prepareInput` that returns a basename and text). A preset does **not** create a shared descriptor
-  or make its ID valid in workflow YAML.
+  `prepareInput` that returns a basename and text). A preset does **not** create a shared descriptor;
+  it is a `moldesk.ai/v1alpha1` compatibility projection and its alias is not valid in `v1alpha2`.
 - `describeOutputGroups`: adapter-owned scientific associations over exact collected references
   (for Boltz, structure ↔ confidence/PAE/PLDDT and record-level affinity).
 

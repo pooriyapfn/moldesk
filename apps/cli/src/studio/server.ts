@@ -305,8 +305,20 @@ function childLogs(steps: Array<{ id: string; childRunId?: string }>, paths: Mol
   return logs;
 }
 
+/** Native artifacts carry dotted extensions (`.json`); legacy ones carry bare format tokens. Never HTML. */
+function bareFormat(format: string): string {
+  return format.startsWith(".") ? format.slice(1) : format;
+}
+
+const STRUCTURE_EXTENSIONS = new Set([".pdb", ".ent", ".cif", ".mmcif"]);
+
+function isPreviewableStructure(artifact: { type: string; format: string; valueDescriptor?: { kind: string; semantic: string } }): boolean {
+  if (artifact.type === "protein_structure") return true;
+  return artifact.valueDescriptor?.kind === "file" && artifact.valueDescriptor.semantic === "structure" && STRUCTURE_EXTENSIONS.has(artifact.format);
+}
+
 function contentTypeFor(artifact: { type: string; format: string }): string {
-  if (artifact.type === "json" || artifact.format === "json") return "application/json; charset=utf-8";
+  if (artifact.type === "json" || bareFormat(artifact.format) === "json") return "application/json; charset=utf-8";
   return "text/plain; charset=utf-8";
 }
 
@@ -428,11 +440,20 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
               type: declaration.type,
               required: declaration.required,
             }))
-          : [];
+          : result.workflowV2
+            ? Object.entries(result.workflowV2.spec.inputs).map(([name, declaration]) => ({
+                name,
+                descriptor: declaration.value,
+                // Controls: a file path, a protein sequence, or inline JSON.
+                inputKind: declaration.value.kind === "file" ? "path" : declaration.value.semantic === "protein_sequence" ? "sequence" : "json",
+                required: true,
+              }))
+            : [];
         sendJson(res, 200, {
           status: "ok",
           valid: result.valid,
-          order: result.steps.map((step) => step.id),
+          apiVersion: result.apiVersion,
+          order: (result.stepsV2 ?? result.steps).map((step) => step.id),
           edges: result.edges,
           diagnostics: result.diagnostics,
           inputs,
@@ -444,7 +465,7 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
         const body = (await readBody(req)) as Record<string, unknown>;
         const source = sourceString(body);
         const inputs = stringRecord(body.inputs, "inputs");
-        const result = planWorkflow(source, { inputs, cwd: workspaceRoot, workspaceRoot, paths });
+        const result = await planWorkflow(source, { inputs, cwd: workspaceRoot, workspaceRoot, paths });
         if (!result.valid || !result.plan) {
           sendJson(res, 200, { status: "ok", valid: false, diagnostics: result.diagnostics });
           return;
@@ -651,7 +672,7 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
         const artifactId = pathId(previewMatch[2]!, "artifact ID", ARTIFACT_ID);
         const artifacts = await getWorkflowArtifacts(runId, { paths });
         const artifact = wantedArtifact(artifacts, artifactId);
-        if (artifact.type !== "protein_structure") {
+        if (!isPreviewableStructure(artifact)) {
           throw studioError("STUDIO_PREVIEW_UNSUPPORTED", `Artifact "${artifactId}" is not a protein structure.`, "Download the artifact instead.");
         }
         const previewName = `${runId}-${artifactId}`.replace(/[^A-Za-z0-9._-]/g, "_");
@@ -678,7 +699,7 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
         const artifacts = await getWorkflowArtifacts(runId, { paths });
         const artifact = wantedArtifact(artifacts, artifactId);
         const stat = fs.statSync(artifact.path);
-        const filename = `${artifact.id}.${artifact.format}`.replace(/[^A-Za-z0-9._-]/g, "_");
+        const filename = `${artifact.id}.${bareFormat(artifact.format)}`.replace(/[^A-Za-z0-9._-]/g, "_");
         res.writeHead(200, {
           "content-type": contentTypeFor(artifact),
           "content-length": stat.size,

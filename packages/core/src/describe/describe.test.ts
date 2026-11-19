@@ -200,3 +200,87 @@ describe("describe", () => {
     }
   });
 });
+
+describe("describe operation contract metadata", () => {
+  const report = profile({});
+
+  it("exposes exactly the shared registry contract for every compiled integration", async () => {
+    const { getModelOperationContract } = await import("../operations/registry.js");
+    const { operationContractFingerprint } = await import("../operations/fingerprint.js");
+    for (const model of models) {
+      const { result } = await describeModel(model.name, { report });
+      const shared = getModelOperationContract(model.name)!;
+      expect(result.operation, model.name).toEqual(JSON.parse(JSON.stringify(shared)));
+      expect(operationContractFingerprint(result.operation as never)).toBe(operationContractFingerprint(shared));
+      expect(result.workflowApiVersions).toEqual(["moldesk.ai/v1alpha2"]);
+    }
+  });
+
+  it("rejects malformed newly exposed contract, parameter and version fields in the public schema", async () => {
+    const validate = new Ajv({ allErrors: true }).compile(schemaForKind("moldesk.model"));
+    const good = JSON.parse(JSON.stringify(await describeIt("rfd4-proteina")));
+    expect(validate(good), JSON.stringify(validate.errors)).toBe(true);
+    const seed = (e: any) => e.result.parameters.find((p: any) => p.randomDefault);
+    for (const mutate of [
+      (e: any) => (e.result.operation.id = 7),
+      (e: any) => delete e.result.operation.inputs,
+      (e: any) => (e.result.operation.outputs[0].value.kind = "blob"),
+      (e: any) => (e.result.operation.parameterDefaults.resolution = "later"),
+      (e: any) => (e.result.operation.kind = "plugin"),
+      (e: any) => (e.result.workflowApiVersions = "v1"),
+      (e: any) => (e.result.workflowApiVersions = [3]),
+      (e: any) => (seed(e).randomDefault = "yes"),
+      (e: any) => (seed(e).integer = "yes"),
+      (e: any) => (seed(e).defaultResolution = 4),
+    ]) {
+      const bad = JSON.parse(JSON.stringify(good));
+      mutate(bad);
+      expect(validate(bad), String(mutate)).toBe(false);
+    }
+  });
+
+  it("carries the shared contract, workflow versions and integer/random metadata", async () => {
+    const { result } = await describeModel("rfd4-proteina", { report });
+    expect(result.operation?.id).toBe("moldesk/model/rfd4-proteina@1");
+    expect(result.workflowApiVersions).toEqual(["moldesk.ai/v1alpha2"]);
+    const seed = result.parameters.find((p) => p.randomDefault);
+    expect(seed).toBeDefined();
+    expect(seed).not.toHaveProperty("default");
+    expect(seed).not.toHaveProperty("defaultsByPlatform");
+    expect(seed?.defaultResolution).toBe("execution-preflight");
+    expect(result.parameters.some((p) => p.integer === true)).toBe(true);
+  });
+
+  it("never invokes executable default hooks while describing", async () => {
+    for (const name of ["boltz", "opendde", "rfd4-proteina"]) {
+      const adapter = getAdapter(name)!;
+      const original = adapter.resolveParamDefaults;
+      let calls = 0;
+      (adapter as { resolveParamDefaults?: unknown }).resolveParamDefaults = (...args: unknown[]) => {
+        calls += 1;
+        return (original as (...a: unknown[]) => unknown)(...args);
+      };
+      try {
+        await describeModel(name, { report });
+      } finally {
+        (adapter as { resolveParamDefaults?: unknown }).resolveParamDefaults = original;
+      }
+      expect(calls).toBe(0);
+    }
+  });
+
+  it("declared platform tables equal the real hook results", async () => {
+    for (const name of ["boltz", "opendde"]) {
+      const adapter = getAdapter(name)!;
+      const { result } = await describeModel(name, { report });
+      const table = result.operation!.parameterDefaults.byPlatform!;
+      for (const platform of Object.keys(table)) {
+        const hook = adapter.resolveParamDefaults!({
+          manifestName: name,
+          installed: { runtime: { kind: "python", python: { platform: platform as never, platformSelected: true } } },
+        });
+        expect(hook).toEqual(table[platform]);
+      }
+    }
+  });
+});

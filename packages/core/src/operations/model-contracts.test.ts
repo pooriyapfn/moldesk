@@ -1,5 +1,5 @@
 import { adapterCatalog } from "@moldesk/adapters";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { MoldeskError } from "../errors.js";
 import { operationContractFingerprint } from "./fingerprint.js";
 import { createModelOperationContract } from "./model-contracts.js";
@@ -123,6 +123,58 @@ describe("createModelOperationContract for the real adapters", () => {
     for (const n of ["bindcraft2", "diffdock", "opendde", "rfd4-proteina"]) expect(discovery(n)).toBe("adapter-hook");
     for (const n of ["boltz", "ligandmpnn", "proteinmpnn"]) expect(discovery(n)).toBe("none");
     expect(createModelOperationContract(manifestFor("boltz"), adapterFor("boltz")).companions.scope).toBe("declared-only");
+  });
+});
+
+describe("declarative platform defaults", () => {
+  const byPlatform = (name: string) => createModelOperationContract(manifestFor(name), adapterFor(name)).parameterDefaults.byPlatform;
+
+  it("assembles the declared Boltz and OpenDDE tables, frozen and detached from the metadata", () => {
+    expect(byPlatform("boltz")).toEqual({
+      "darwin-arm64": { accelerator: "mps", write_full_pae: true },
+      "linux-x64": { accelerator: "gpu", write_full_pae: false },
+    });
+    expect(byPlatform("opendde")).toEqual({ "darwin-arm64": { device: "mps" }, "linux-x64": { device: "cuda" } });
+    expect(Object.isFrozen(byPlatform("boltz"))).toBe(true);
+    expect(Object.isFrozen(byPlatform("boltz")!["darwin-arm64"])).toBe(true);
+  });
+
+  it("adds no empty data (and keeps the fingerprint) for models without a table", () => {
+    for (const name of ["proteinmpnn", "ligandmpnn", "diffdock", "rfd4-proteina", "bindcraft2"]) {
+      expect(createModelOperationContract(manifestFor(name), adapterFor(name)).parameterDefaults).not.toHaveProperty("byPlatform");
+    }
+  });
+
+  it("rejects unknown platforms, unknown or non-dynamic parameters, bad values and unsafe tables, and accepts a valid one", () => {
+    const build = (table: unknown) => () =>
+      createModelOperationContract(
+        syntheticManifest("synthetic"),
+        throwingAdapter(
+          "synthetic",
+          { ...syntheticMetadata("synthetic"), dynamicDefaultParameters: ["mode"], parameterDefaultsByPlatform: table } as never,
+          { params: [{ name: "mode", type: "string", enum: ["a", "b"] }, { name: "level", type: "number", integer: true, min: 1, max: 9, default: 3 }], resolveParamDefaults: () => ({}) },
+        ),
+      );
+    expect(build({ "linux-x64": { mode: "a" }, "darwin-arm64": { mode: "b" } })).not.toThrow();
+    for (const table of [
+      { "windows-x64": { mode: "a" } },
+      { "linux-x64": { nope: "a" } },
+      { "linux-x64": { level: 4 } }, // declared but not dynamic
+      { "linux-x64": { mode: "c" } }, // outside the enum
+      { "linux-x64": { mode: 3 } },
+      { "linux-x64": [] },
+      [],
+      JSON.parse('{"linux-x64":{"__proto__":"x"}}'),
+    ]) {
+      expect(build(table), JSON.stringify(table)).toThrow();
+    }
+  });
+
+  it("assembling a contract runs no executable default hook", () => {
+    const adapter = adapterFor("opendde");
+    const hook = vi.spyOn(adapter, "resolveParamDefaults");
+    createModelOperationContract(manifestFor("opendde"), adapter);
+    expect(hook).not.toHaveBeenCalled();
   });
 });
 

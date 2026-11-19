@@ -653,3 +653,21 @@ describe("opendde manifest consistency", () => {
     ]);
   });
 });
+
+describe("openddeAdapter.validateInput companion overlay", () => {
+  it("validates mapped managed files after the originals are removed and rejects missing, extra and duplicate IDs", async () => {
+    const dir = tempDir();
+    const file = writeJob(dir, [{ name: "a", sequences: [protein({ pairedMsaPath: "p.a3m" })] }]);
+    fs.writeFileSync(path.join(dir, "p.a3m"), ">q\nACDEFGHIK\n");
+    const managed = tempDir();
+    const mappedPath = path.join(managed, "p.a3m");
+    fs.copyFileSync(path.join(dir, "p.a3m"), mappedPath);
+    fs.rmSync(path.join(dir, "p.a3m"));
+    const overlay = [{ id: "j0-s0-paired-msa", path: mappedPath }];
+    await expect(openddeAdapter.validateInput(file, { companionInputs: overlay })).resolves.toBeUndefined();
+    await expect(openddeAdapter.validateInput(file)).rejects.toMatchObject({ code: "INVALID_RUN_INPUT" });
+    await expect(openddeAdapter.validateInput(file, { companionInputs: [] })).rejects.toMatchObject({ code: "INVALID_RUN_INPUT" });
+    await expect(openddeAdapter.validateInput(file, { companionInputs: [...overlay, { id: "extra", path: mappedPath }] })).rejects.toMatchObject({ code: "INVALID_RUN_INPUT" });
+    await expect(openddeAdapter.validateInput(file, { companionInputs: [...overlay, ...overlay] })).rejects.toMatchObject({ code: "INVALID_RUN_INPUT" });
+  });
+});

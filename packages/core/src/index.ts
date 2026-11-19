@@ -278,7 +278,17 @@ export type {
   WorkflowRunStatus,
   WorkflowStepOutput,
   WorkflowStepStatus,
+  WorkflowNativeAttemptOutputs,
+  WorkflowNativeCachePayload,
+  WorkflowNativeCollection,
+  WorkflowNativeGroup,
+  WorkflowNativeGroupMember,
+  WorkflowNativeItem,
+  WorkflowStoredOutputs,
 } from "./workflows/store.js";
+export { isNativeAttemptOutputs } from "./workflows/store.js";
+export { parseStoredWorkflowPlan, verifyWorkflowPlanBindings, workflowPlanBindingDrift } from "./workflows/plan-compatibility.js";
+export type { WorkflowImplementationIdentity } from "./workflows/implementation-identity.js";
 export {
   cancelWorkflowRun,
   executeWorkflowRun,
@@ -314,6 +324,7 @@ export {
   operationContractFingerprint,
   runModelOperation,
   validateOperationContract,
+  validateProvidedOperationParameters,
 } from "./operations/index.js";
 export type {
   CreateOperationRegistryOptions,
@@ -331,8 +342,10 @@ export type {
   OperationJsonValue,
   OperationOutputCollection,
   OperationParameterDefaults,
+  OperationPlatformDefaults,
   OperationPolicies,
   OperationRegistry,
+  ProvidedOperationParameters,
   OperationValueDescriptor,
   ResolvedModelOutputGroup,
   RunModelOperationDeps,
@@ -340,3 +353,56 @@ export type {
   RunModelOperationResult,
   ToolOperationContract,
 } from "./operations/index.js";
+
+export {
+  WORKFLOW_API_VERSION_V1ALPHA1,
+  WORKFLOW_API_VERSION_V1ALPHA2,
+  WORKFLOW_API_VERSIONS,
+} from "./workflows/versions.js";
+export type { WorkflowApiVersion } from "./workflows/versions.js";
+export {
+  LEGACY_STORAGE_EXTENSIONS,
+  SCALAR_CARDINALITY,
+  checkAssignable,
+  descriptorAcceptsExtension,
+  isSingleton,
+  legacyTokenDescriptor,
+} from "./workflows/typing.js";
+export type {
+  LegacyWorkflowToken,
+  WorkflowCardinality,
+  WorkflowTypeMismatch,
+  WorkflowTypeMismatchCode,
+} from "./workflows/typing.js";
+
+export {
+  createWorkflowOperationCatalog,
+  defaultWorkflowOperationCatalog,
+} from "./workflows/operations.js";
+export type {
+  CreateWorkflowOperationCatalogOptions,
+  WorkflowCatalogEntry,
+  WorkflowInputPort,
+  WorkflowOperationCatalog,
+  WorkflowOperationMode,
+  WorkflowOutputPort,
+  WorkflowPresetBinding,
+  WorkflowResolvedOperation,
+  WorkflowVersionPorts,
+} from "./workflows/operations.js";
+export type {
+  ParseWorkflowOptions,
+  WorkflowAnyDocument,
+  WorkflowDocumentV1,
+  WorkflowDocumentV2,
+  WorkflowInputDeclarationV2,
+  WorkflowSchemaOptions,
+  WorkflowStepV1,
+  WorkflowStepV2,
+} from "./workflows/schema.js";
+export type {
+  ValidateWorkflowOptions,
+  WorkflowPlanBindingV2,
+  WorkflowPlanOutputV2,
+  WorkflowPlanStepV2,
+} from "./workflows/compiler.js";

@@ -3,6 +3,7 @@ import path from "node:path";
 import { MoldeskError, type OutputSpec } from "@moldesk/registry";
 import { runCommand, type CompanionInputRef } from "@moldesk/runtime";
 import type { ModelAdapterDefinition, RunContext, InstallContext } from "../index.js";
+import { companionOverlay } from "../companion-overlay.js";
 import { collectGlobOutputs } from "../outputs.js";
 import { bindcraft2Operation } from "./operation.js";
 import { describeBindCraft2Visualization } from "./visualization.js";
@@ -98,6 +99,11 @@ function refs(job: Campaign): CompanionInputRef[] {
   const result = job.targets.map((t, i) => ({ id: `target-${i}`, sourcePath: t.target_path as string }));
   if (job.binder_scaffold) result.push({ id: "scaffold", sourcePath: job.binder_scaffold as string });
   return result;
+}
+function checkMappedReference(ref: CompanionInputRef, file: string): void {
+  let stat: fs.Stats;
+  try { stat = fs.statSync(file); } catch { fail(`Missing companion: ${ref.id}.`); }
+  if (!stat.isFile() || stat.size === 0) fail(`Companion must be a non-empty regular file: ${ref.id}.`);
 }
 function checkReference(input: string, ref: CompanionInputRef): void {
   const root = fs.realpathSync(path.dirname(input));
@@ -237,9 +243,14 @@ export const bindcraft2Adapter: ModelAdapterDefinition = {
     { name: "min_length", type: "number", min: 1 }, { name: "max_length", type: "number", min: 1 },
     { name: "resume", type: "boolean", description: "Only false supported; each run is fresh" },
   ],
-  async validateInput(inputPath) {
+  async validateInput(inputPath, validation) {
     const job = parse(inputPath);
-    for (const ref of refs(job)) checkReference(inputPath, ref);
+    const declared = refs(job);
+    const overlay = companionOverlay(validation, declared.map((ref) => ref.id), (message) => fail(message));
+    for (const ref of declared) {
+      if (overlay) checkMappedReference(ref, overlay.get(ref.id)!);
+      else checkReference(inputPath, ref);
+    }
   },
   async resolveCompanionInputs(inputPath) { return refs(parse(inputPath)); },
   async installPlan() { return { steps: [{ id: "dependencies", description: "Install pinned BindCraft2 and CUDA/JAX dependencies" }, { id: "assets", description: "Verify managed AlphaFold and shipped MPNN weights" }, { id: "verify", description: "Check presets, CLI, weights and real JAX CUDA operation" }] }; },

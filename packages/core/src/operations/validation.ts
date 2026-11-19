@@ -7,6 +7,7 @@ import {
   isOperationPlainObject,
   validateOperationParameterDescriptors,
   validateOperationPlainData,
+  validateOperationPlatformDefaults,
   validateOperationPolicies,
 } from "@moldesk/adapters";
 
@@ -240,7 +241,7 @@ export function validateOperationContract(contract: unknown): string[] {
       add("contract.parameterDefaults must be a plain object.");
     } else {
       const e: string[] = [];
-      keys(defaults, ["dynamic", "random", "resolution"], ["dynamic", "random", "resolution"], "contract.parameterDefaults", e);
+      keys(defaults, ["dynamic", "random", "resolution", "byPlatform"], ["dynamic", "random", "resolution"], "contract.parameterDefaults", e);
       addAll(e);
       if (defaults.resolution !== undefined && defaults.resolution !== "execution-preflight") {
         add('contract.parameterDefaults.resolution must be "execution-preflight".');
@@ -268,6 +269,16 @@ export function validateOperationContract(contract: unknown): string[] {
         for (const name of random) {
           if (!defaults.dynamic.includes(name)) add(`random-default parameter "${name}" must also be dynamic.`);
         }
+      }
+      if (defaults.byPlatform !== undefined && paramErrors.length === 0 && Array.isArray(defaults.dynamic)) {
+        addAll(
+          validateOperationPlatformDefaults(
+            defaults.byPlatform,
+            contract.parameters as never,
+            defaults.dynamic.filter((name): name is string => typeof name === "string"),
+            "contract.parameterDefaults.byPlatform",
+          ),
+        );
       }
     }
   }

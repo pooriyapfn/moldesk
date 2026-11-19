@@ -17,13 +17,20 @@ import type {
 } from "@moldesk/adapters";
 import { getMoldeskPaths, runDir as childRunDirectory } from "@moldesk/runtime";
 import { MoldeskError } from "../errors.js";
+import { ensureManagedDirectory } from "./managed-files.js";
 import { assertOperationDirectory, copyOperationArtifact, readOperationArtifact, verifyOperationArtifact } from "../operations/artifacts.js";
-import { getModelOperationContract, getOperationContract } from "../operations/registry.js";
+import { getModelOperationContract } from "../operations/registry.js";
 import { runModelOperation, type RunModelOperationDeps } from "../operations/run-model.js";
-import type { WorkflowModelRequirement, WorkflowPlanStep } from "./compiler.js";
+import type { WorkflowModelRequirement, WorkflowPlanStep, WorkflowPlanStepV2 } from "./compiler.js";
 import type { WorkflowExecutionOptions, WorkflowStageInput } from "./execute.js";
-import { getWorkflowOperation, type WorkflowOperation } from "./operations.js";
-import type { WorkflowAttemptOutputs, WorkflowStepOutput } from "./store.js";
+import { defaultWorkflowOperationCatalog, getWorkflowOperation, type WorkflowOperation, type WorkflowOperationCatalog } from "./operations.js";
+import type {
+  WorkflowAttemptOutputs,
+  WorkflowNativeAttemptOutputs,
+  WorkflowNativeCollection,
+  WorkflowNativeGroup,
+  WorkflowStepOutput,
+} from "./store.js";
 
 export interface ExecuteWorkflowModelStepRequest {
   step: WorkflowPlanStep;
@@ -56,28 +63,20 @@ function cancelled(details?: Record<string, unknown>): MoldeskError {
   return workflowError("WORKFLOW_RUN_CANCELLED", "The model operation was cancelled.", "Resume the run when ready.", details);
 }
 
-/** Shared execution policies for a workflow operation: a model's native contract, or a CPU tool's descriptor. */
+/**
+ * Shared execution policies for a workflow operation, resolved through the operation catalog (the
+ * shared contract), never through a model name or a legacy `requirements.model` field.
+ */
 export function getWorkflowExecutionPolicies(
   uses: string,
-  deps: { getWorkflowOperation?: (uses: string) => WorkflowOperation | undefined; registry?: RunModelOperationDeps["registry"] } = {},
+  deps: { catalog?: WorkflowOperationCatalog } = {},
 ): OperationPolicies {
-  const operation = (deps.getWorkflowOperation ?? getWorkflowOperation)(uses);
-  if (!operation) {
+  const catalog = deps.catalog ?? defaultWorkflowOperationCatalog();
+  const entry = catalog.resolve(uses);
+  if (!entry) {
     throw workflowError("WORKFLOW_OPERATION_UNKNOWN", `Unknown workflow operation "${uses}".`, "Use a supported workflow operation.");
   }
-  const model = operation.requirements.model;
-  if (model !== undefined) {
-    const contract = deps.registry ? deps.registry.forModel(model) : getModelOperationContract(model);
-    if (!contract) {
-      throw workflowError("WORKFLOW_OPERATION_CONTRACT_MISSING", `No shared operation contract exists for model "${model}".`, "Repair the adapter catalog.");
-    }
-    return contract.policies;
-  }
-  const contract = deps.registry ? deps.registry.get(uses) : getOperationContract(uses);
-  if (!contract || contract.kind !== "tool") {
-    throw workflowError("WORKFLOW_OPERATION_CONTRACT_MISSING", `No shared tool contract exists for "${uses}".`, "Repair the operation catalog.");
-  }
-  return contract.policies;
+  return entry.contract.policies;
 }
 
 function legacyFormat(extension: string): string | undefined {
@@ -398,4 +397,144 @@ export async function executeWorkflowModelStep(
       operationContractSha256: result.contractSha256,
     },
   };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Native model steps: the verified managed primary goes straight to the generic runner.
+// ---------------------------------------------------------------------------------------------
+
+export interface NativeModelStepCompanion {
+  id: string;
+  declaredSourcePath: string;
+  /** Absolute managed path inside the primary's input package. */
+  path: string;
+  sha256: string;
+  sizeBytes: number;
+}
+
+export interface ExecuteNativeModelStepRequest {
+  step: WorkflowPlanStepV2;
+  requirement: WorkflowModelRequirement;
+  runDir: string;
+  attemptDir: string;
+  /** Absolute managed primary file and its input package root. */
+  primary: { path: string; root: string; sha256: string; sizeBytes: number };
+  /** The frozen companion set approved at planning time (possibly empty). */
+  companions: readonly NativeModelStepCompanion[];
+}
+
+const NATIVE_SAFE_COMPONENT = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
+/**
+ * Runs a planned native model step. Nothing here names a model or needs an adapter preset: the
+ * contract in the plan, the string parameters and the frozen companion set drive the generic runner.
+ * Every verified output collection is copied to `outputs/<collection>/<index><ext>`; groups are
+ * remapped to durable `{collection, index}` references. Writes no database rows.
+ */
+export async function executeNativeModelStep(
+  request: ExecuteNativeModelStepRequest,
+  options: WorkflowExecutionOptions,
+  onChildRunCreated: (runId: string) => void,
+  deps: RunModelOperationDeps = {},
+): Promise<WorkflowNativeAttemptOutputs> {
+  const { step, requirement, runDir, attemptDir, primary, companions } = request;
+  const signal = options.signal;
+  if (signal?.aborted) throw cancelled();
+  if (step.contract.kind !== "model") throw bindingInvalid(`Step "${step.id}" is not a native model operation.`);
+  const paths = options.paths ?? getMoldeskPaths();
+
+  let result;
+  try {
+    result = await runModelOperation(
+      step.contract.id,
+      { path: primary.path, root: primary.root, sha256: primary.sha256, sizeBytes: primary.sizeBytes },
+      {
+        paths,
+        params: { ...step.parameters.supplied },
+        expectedInstallation: {
+          installationId: requirement.installationId,
+          manifestSha256: requirement.manifestSha256,
+          runtimeFingerprint: requirement.runtime.fingerprint,
+          environmentFingerprint: requirement.environmentFingerprint,
+        },
+        companionInputs: companions.map((companion) => ({ ...companion, root: primary.root })),
+        signal,
+        onLog: options.onLog,
+        runtimeProvider: options.runtimeProvider,
+        onRunCreated: onChildRunCreated,
+      },
+      { registry: deps.registry, runModel: deps.runModel, getAdapter: deps.getAdapter },
+    );
+  } catch (error) {
+    translateNative(error);
+  }
+
+  const childId = result.childRunId;
+  const childOutputDir = path.join(childRunDirectory(childId, { MOLDESK_HOME: paths.home }), "output");
+  const collections: Record<string, WorkflowNativeCollection> = {};
+  const indexOf = new Map<string, { collection: string; index: number }>();
+  const outputFailure = (message: string): MoldeskError =>
+    workflowError("WORKFLOW_MODEL_OUTPUT_INVALID", message, "Re-run the model step; the child output is damaged.", { childRunId: childId });
+  try {
+    assertOperationDirectory(attemptDir, runDir);
+    const outputsRoot = path.join(attemptDir, "outputs");
+    for (const declared of step.outputs) {
+      if (!NATIVE_SAFE_COMPONENT.test(declared.name)) throw outputFailure(`Output collection "${declared.name}" has an unsafe name.`);
+      const items = result.outputs[declared.name] ?? [];
+      if (items.length < declared.minItems || (declared.maxItems !== undefined && items.length > declared.maxItems)) {
+        throw outputFailure(`Collection "${declared.name}" has ${items.length} items, outside its declared bounds (child run ${childId}).`);
+      }
+      const copiedItems: WorkflowNativeCollection["items"] = [];
+      if (items.length > 0) {
+        ensureManagedDirectory(runDir, path.join(outputsRoot, declared.name));
+      }
+      for (const [index, item] of items.entries()) {
+        if (declared.value.kind !== "file" || !declared.value.formats.includes(item.format)) {
+          throw outputFailure(`Output ${item.path} has format "${item.format}", which "${declared.name}" does not declare.`);
+        }
+        const destination = path.join(outputsRoot, declared.name, `${index}${item.format}`);
+        const copied = await copyOperationArtifact(item, destination, { sourceRoot: childOutputDir, destinationRoot: runDir, signal });
+        copiedItems.push({
+          relativePath: path.relative(runDir, copied.path),
+          sha256: copied.sha256,
+          sizeBytes: copied.sizeBytes,
+          extension: item.format,
+        });
+        indexOf.set(`${declared.name}\0${path.normalize(item.path)}`, { collection: declared.name, index });
+      }
+      collections[declared.name] = { value: structuredClone(declared.value), items: copiedItems };
+    }
+
+    const groups: WorkflowNativeGroup[] = result.groups.map((group) => ({
+      id: group.id,
+      key: { ...group.key },
+      members: group.members.map((member) => {
+        const reference = indexOf.get(`${member.artifact.id}\0${path.normalize(member.artifact.path)}`);
+        if (!reference) throw outputFailure(`Group "${group.id}" references an output that was not copied.`);
+        return { role: member.role, collection: reference.collection, index: reference.index };
+      }),
+    }));
+    if (signal?.aborted) throw cancelled({ childRunId: childId });
+    return {
+      schemaVersion: 2,
+      outputs: collections,
+      groups,
+      childRunId: childId,
+      fingerprints: {
+        installationFingerprint: result.record.installationFingerprint,
+        manifestSha256: result.record.manifestSha256,
+        operationContractSha256: result.contractSha256,
+      },
+      parameters: {
+        supplied: Object.fromEntries(Object.entries(result.record.parameters.supplied).map(([k, v]) => [k, String(v)])),
+        effective: { ...result.record.parameters.effective },
+      },
+    };
+  } catch (error) {
+    if (error instanceof MoldeskError && error.code === "OPERATION_CANCELLED") throw cancelled({ childRunId: childId });
+    if (error instanceof MoldeskError && error.code === "OPERATION_ARTIFACT_INVALID") {
+      throw outputFailure(`A model output could not be copied with its verified identity: ${error.message} (child run ${childId})`);
+    }
+    throw error;
+  }
 }

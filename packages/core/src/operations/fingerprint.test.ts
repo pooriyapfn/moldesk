@@ -23,6 +23,20 @@ describe("operationContractFingerprint", () => {
     expect(fp(swapped)).not.toBe(fp(base));
   });
 
+  it("covers declarative platform defaults, and omitting them leaves the fingerprint of a contract unchanged", () => {
+    const boltz = () => getModelOperationContract("boltz")!;
+    const base = fp(boltz());
+    const edited = clone(boltz());
+    edited.parameterDefaults.byPlatform["linux-x64"].accelerator = "cpu";
+    expect(fp(edited)).not.toBe(base);
+    const stripped = clone(boltz());
+    delete stripped.parameterDefaults.byPlatform;
+    expect(fp(stripped)).not.toBe(base);
+    const mpnn = clone(getModelOperationContract("proteinmpnn")!);
+    expect(mpnn.parameterDefaults).not.toHaveProperty("byPlatform");
+    expect(fp(mpnn)).toBe(fp(getModelOperationContract("proteinmpnn")!));
+  });
+
   it("changes for every significant field", () => {
     const base = fp(rfd4());
     const change = (mut: (c: any) => void) => { const c = clone(rfd4()); mut(c); return fp(c); };

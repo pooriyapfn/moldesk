@@ -80,10 +80,20 @@ export interface OperationPolicies {
   };
 }
 
+/** Platform-keyed declarative descriptions of what a dynamic-default hook yields. Never executable. */
+export type OperationPlatformDefaults = {
+  readonly [platform: string]: { readonly [parameter: string]: string | number | boolean };
+};
+
+/** Platforms a declarative default table may name. Mirrors the registry's supported platform IDs. */
+export const OPERATION_DEFAULT_PLATFORMS: readonly string[] = Object.freeze(["darwin-arm64", "linux-x64"]);
+
 export interface OperationParameterDefaults {
   readonly dynamic: readonly string[];
   readonly random: readonly string[];
   readonly resolution: "execution-preflight";
+  /** Optional description of existing hook behavior; the runtime hook stays authoritative. */
+  readonly byPlatform?: OperationPlatformDefaults;
 }
 
 export interface OperationCompanionContract {
@@ -110,6 +120,8 @@ export interface ModelOperationMetadata {
   };
   readonly outputs: readonly ModelOperationOutputMetadata[];
   readonly dynamicDefaultParameters: readonly string[];
+  /** Optional declarative per-platform defaults for dynamic parameters (description only). */
+  readonly parameterDefaultsByPlatform?: OperationPlatformDefaults;
   readonly policies: OperationPolicies;
 }
 
@@ -408,6 +420,61 @@ export function validateOperationParameterDescriptors(descriptors: unknown): str
   return errors;
 }
 
+/**
+ * Validate a declarative platform-defaults table against declared parameter descriptors. Pure: never
+ * calls a hook. Values follow existing parameter semantics (type, bounds, integer, enum).
+ */
+export function validateOperationPlatformDefaults(
+  table: unknown,
+  params: readonly ParamDescriptor[],
+  dynamic: readonly string[],
+  path: string,
+): string[] {
+  const dataIssues = validateOperationPlainData(table, path);
+  if (dataIssues.length > 0) return dataIssues;
+  if (!isOperationPlainObject(table)) return [`${path} must be a plain object.`];
+  const errors: string[] = [];
+  for (const platform of Object.keys(table)) {
+    const at = `${path}.${platform}`;
+    if (!OPERATION_DEFAULT_PLATFORMS.includes(platform)) {
+      errors.push(`${at} is not a supported platform (${OPERATION_DEFAULT_PLATFORMS.join(", ")}).`);
+      continue;
+    }
+    const entry = table[platform];
+    if (!isOperationPlainObject(entry)) {
+      errors.push(`${at} must be a plain object.`);
+      continue;
+    }
+    for (const name of Object.keys(entry)) {
+      const field = `${at}.${name}`;
+      const param = params.find((candidate) => candidate.name === name);
+      if (!param) {
+        errors.push(`${field} is not a declared parameter.`);
+        continue;
+      }
+      if (!dynamic.includes(name)) errors.push(`${field} must be a declared dynamic-default parameter.`);
+      if (param.randomDefault === true) {
+        errors.push(`${field} is a random-default parameter and must not have a platform default.`);
+        continue;
+      }
+      const value = entry[name];
+      if (typeof value !== param.type || (typeof value === "number" && !Number.isFinite(value))) {
+        errors.push(`${field} must be a ${param.type}.`);
+        continue;
+      }
+      if (typeof value === "number") {
+        if (param.integer === true && !Number.isInteger(value)) errors.push(`${field} must be an integer.`);
+        if (param.min !== undefined && value < param.min) errors.push(`${field} must be >= ${param.min}.`);
+        if (param.max !== undefined && value > param.max) errors.push(`${field} must be <= ${param.max}.`);
+      }
+      if (param.enum !== undefined && !(param.enum as readonly unknown[]).includes(value)) {
+        errors.push(`${field} must be one of ${param.enum.join(", ")}.`);
+      }
+    }
+  }
+  return errors;
+}
+
 function validateStringEnum(
   value: unknown,
   allowed: readonly string[],
@@ -513,7 +580,7 @@ export function validateModelOperationMetadata(
   };
 
   const unsafeUnknown: string[] = [];
-  checkKeys(metadata, ["schemaVersion", "id", "summary", "input", "outputs", "dynamicDefaultParameters", "policies"], ["schemaVersion", "id", "summary", "input", "outputs", "dynamicDefaultParameters", "policies"], "operation", unsafeUnknown);
+  checkKeys(metadata, ["schemaVersion", "id", "summary", "input", "outputs", "dynamicDefaultParameters", "parameterDefaultsByPlatform", "policies"], ["schemaVersion", "id", "summary", "input", "outputs", "dynamicDefaultParameters", "policies"], "operation", unsafeUnknown);
   unsafeUnknown.forEach(add);
 
   if (metadata.schemaVersion !== undefined && metadata.schemaVersion !== 1) add("operation.schemaVersion must be 1.");
@@ -635,6 +702,18 @@ export function validateModelOperationMetadata(
   }
   if (randomNames.length > 0 && !context.hasDefaultResolver) {
     add("random-default parameters require a resolveParamDefaults hook.");
+  }
+
+  if (metadata.parameterDefaultsByPlatform !== undefined && paramErrors.length === 0) {
+    const dynamicNames = Array.isArray(dynamic) ? dynamic.filter((name): name is string => typeof name === "string") : [];
+    for (const message of validateOperationPlatformDefaults(
+      metadata.parameterDefaultsByPlatform,
+      params,
+      dynamicNames,
+      "operation.parameterDefaultsByPlatform",
+    )) {
+      add(message);
+    }
   }
 
   if (metadata.policies !== undefined) {

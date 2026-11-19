@@ -14,7 +14,8 @@ import type { CloudRunDeps, CloudRunOptions } from "./cloud/run.js";
 import { MoldeskError } from "./errors.js";
 import { digest } from "./hash.js";
 import { listInstalledModels } from "./install-state.js";
-import { allocateRunDirectory, collectRunOutputs, createRunSnapshot, finalizeRun, prepareRunParams, toErrorInfo, writeRunRecord } from "./run-lifecycle.js";
+import { verifyOperationArtifact } from "./operations/artifacts.js";
+import { allocateRunDirectory, assertDeclarationsMatch, collectRunOutputs, companionChanged, createRunSnapshot, finalizeRun, prepareRunParams, toErrorInfo, writeRunRecord } from "./run-lifecycle.js";
 import type { RunArtifact, RunWarning } from "./run-report.js";
 
 /**
@@ -28,6 +29,19 @@ import type { RunArtifact, RunWarning } from "./run-report.js";
  */
 /** Identity the copied primary input must have; checked against the snapshot actually consumed. */
 export interface RunInputIdentity {
+  readonly sha256: string;
+  readonly sizeBytes: number;
+}
+
+/**
+ * One frozen companion a workflow approved. `path` is the managed copy under `root`; the primary
+ * job's declaration (`id` and `declaredSourcePath`) must still match what its bytes declare.
+ */
+export interface RunCompanionExpectation {
+  readonly id: string;
+  readonly declaredSourcePath: string;
+  readonly path: string;
+  readonly root: string;
   readonly sha256: string;
   readonly sizeBytes: number;
 }
@@ -72,6 +86,13 @@ export interface RunModelOptions {
    * covered by this expectation.
    */
   expectedInput?: RunInputIdentity;
+  /**
+   * Local runs only. The complete frozen companion set. `undefined` keeps ordinary discovery and
+   * staging; `[]` binds the run to an empty declared set. The declarations found in the primary
+   * job must match this set exactly (IDs and declared source strings); the guard can neither add nor
+   * suppress a required companion. Mismatches fail as `RUN_COMPANION_INPUT_CHANGED`.
+   */
+  expectedCompanionInputs?: readonly RunCompanionExpectation[];
   /** Local runs only. A mismatch with the selected installation rejects with `RUN_INSTALLATION_CHANGED` before allocation. */
   expectedInstallation?: RunModelInstallationIdentity;
 }
@@ -165,11 +186,56 @@ function invalidExpectation(message: string): MoldeskError {
 }
 
 /** Copies expectation primitives synchronously so later mutation by the caller cannot change them. */
+const COMPANION_ID = /^[A-Za-z0-9_-]+$/;
+const COMPANION_FIELDS = "declaredSourcePath,id,path,root,sha256,sizeBytes";
+
+function captureCompanions(value: unknown): RunCompanionExpectation[] {
+  if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype) {
+    throw invalidExpectation("expectedCompanionInputs must be an array.");
+  }
+  const seen = new Set<string>();
+  const out: RunCompanionExpectation[] = [];
+  value.forEach((entry: unknown, index) => {
+    const at = `expectedCompanionInputs[${index}]`;
+    if (!isPlainRecord(entry) || Object.keys(entry).sort().join() !== COMPANION_FIELDS) {
+      throw invalidExpectation(`${at} must contain exactly id, declaredSourcePath, path, root, sha256 and sizeBytes.`);
+    }
+    const { id, declaredSourcePath, path: file, root, sha256, sizeBytes } = entry;
+    if (typeof id !== "string" || !COMPANION_ID.test(id) || ["__proto__", "constructor", "prototype"].includes(id)) {
+      throw invalidExpectation(`${at}.id must be a safe identifier.`);
+    }
+    if (seen.has(id)) throw invalidExpectation(`${at}.id "${id}" is duplicated.`);
+    seen.add(id);
+    if (typeof declaredSourcePath !== "string" || declaredSourcePath.length === 0 || declaredSourcePath.includes("\0")) {
+      throw invalidExpectation(`${at}.declaredSourcePath must be a nonempty string.`);
+    }
+    for (const [name, text] of Object.entries({ path: file, root })) {
+      if (typeof text !== "string" || !path.isAbsolute(text) || text.includes("\0")) {
+        throw invalidExpectation(`${at}.${name} must be an absolute path.`);
+      }
+    }
+    if (typeof sha256 !== "string" || !SHA256_PATTERN.test(sha256)) {
+      throw invalidExpectation(`${at}.sha256 must be a lowercase 64-character hex digest.`);
+    }
+    if (typeof sizeBytes !== "number" || !Number.isSafeInteger(sizeBytes) || sizeBytes <= 0) {
+      throw invalidExpectation(`${at}.sizeBytes must be a positive safe integer.`);
+    }
+    out.push({ id, declaredSourcePath, path: file as string, root: root as string, sha256, sizeBytes });
+  });
+  return out;
+}
+
 function captureExpectations(options: RunModelOptions): {
   expectedInput?: RunInputIdentity;
   expectedInstallation?: RunModelInstallationIdentity;
+  expectedCompanionInputs?: RunCompanionExpectation[];
 } {
-  const out: { expectedInput?: RunInputIdentity; expectedInstallation?: RunModelInstallationIdentity } = {};
+  const out: {
+    expectedInput?: RunInputIdentity;
+    expectedInstallation?: RunModelInstallationIdentity;
+    expectedCompanionInputs?: RunCompanionExpectation[];
+  } = {};
+  if (options.expectedCompanionInputs !== undefined) out.expectedCompanionInputs = captureCompanions(options.expectedCompanionInputs);
   const input: unknown = options.expectedInput;
   if (input !== undefined) {
     if (!isPlainRecord(input) || Object.keys(input).sort().join() !== "sha256,sizeBytes") {
@@ -213,6 +279,28 @@ function captureExpectations(options: RunModelOptions): {
   return out;
 }
 
+/**
+ * Guarded local preflight: the frozen set must equal what the verified primary bytes declare, every
+ * managed file must still match its root/hash/size, and adapter validation runs against the managed
+ * files (never the original locations).
+ */
+async function checkCompanionGuard(
+  adapter: NonNullable<ReturnType<typeof getAdapter>>,
+  primaryPath: string,
+  expected: readonly RunCompanionExpectation[],
+): Promise<void> {
+  const declared = (await adapter.resolveCompanionInputs?.(primaryPath)) ?? [];
+  assertDeclarationsMatch(declared, expected);
+  for (const entry of expected) {
+    try {
+      await verifyOperationArtifact({ path: entry.path, sha256: entry.sha256, sizeBytes: entry.sizeBytes }, { root: entry.root });
+    } catch (error) {
+      throw companionChanged(`Companion "${entry.id}" no longer matches its approved identity: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  await adapter.validateInput(primaryPath, { companionInputs: expected.map((entry) => ({ id: entry.id, path: entry.path })) });
+}
+
 export async function runModel(
   modelName: string,
   inputPath: string,
@@ -222,10 +310,14 @@ export async function runModel(
 
   // --- Remote execution is dispatched before any local installation lookup: it never needs one. ---
   if (options.compute === "runpod") {
-    if (options.expectedInput !== undefined || options.expectedInstallation !== undefined) {
+    if (
+      options.expectedInput !== undefined ||
+      options.expectedInstallation !== undefined ||
+      options.expectedCompanionInputs !== undefined
+    ) {
       throw runFailure(
         "RUN_EXPECTATION_UNSUPPORTED",
-        "Input and installation expectations are supported only for local runs.",
+        "Input, companion and installation expectations are supported only for local runs.",
         "Remove the expectation, or run locally.",
       );
     }
@@ -316,7 +408,11 @@ export async function runModel(
     throw runFailure("ADAPTER_NOT_FOUND", `No adapter is registered for ${modelName}.`, "Repair the registry installation.");
   }
   const resolvedInputPath = path.resolve(inputPath);
-  await adapter.validateInput(resolvedInputPath);
+  if (expectations.expectedCompanionInputs) {
+    await checkCompanionGuard(adapter, resolvedInputPath, expectations.expectedCompanionInputs);
+  } else {
+    await adapter.validateInput(resolvedInputPath);
+  }
 
   const { effectiveParams } = prepareRunParams(adapter, manifest.name, { runtime: installed.runtime }, options.params);
 
@@ -336,6 +432,7 @@ export async function runModel(
     effectiveParams,
     signal: options.signal,
     expectedInput: expectations.expectedInput,
+    ...(expectations.expectedCompanionInputs ? { expectedCompanionInputs: expectations.expectedCompanionInputs } : {}),
   });
   if (!snapshot.ok) return { status: snapshot.record.status as RunModelResult["status"], record: snapshot.record };
   const { record, startedAt, storedInputPath, companionInputs } = snapshot;

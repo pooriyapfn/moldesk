@@ -19,6 +19,9 @@ import {
   workflowOperationCatalog,
   type WorkflowDiagnostic,
   type WorkflowPlan,
+  WORKFLOW_API_VERSIONS,
+  WORKFLOW_API_VERSION_V1ALPHA1,
+  type WorkflowApiVersion,
   type WorkflowRunSummary,
 } from "@moldesk/core";
 import { confirm } from "../utils/confirm.js";
@@ -178,11 +181,50 @@ function statusSummary(runId: string): WorkflowRunSummary {
 
 function printRun(summary: WorkflowRunSummary): void {
   console.log(`${summary.status} ${summary.runId} (${summary.steps.length} steps, ${summary.artifacts.length} artifacts)`);
-  for (const step of summary.steps) console.log(`  ${step.id}: ${step.status} (attempt ${step.attempt})`);
+  for (const step of summary.steps) {
+    console.log(`  ${step.id}: ${step.status} (attempt ${step.attempt})`);
+    // Native steps: every produced file, including each item of a many-valued collection.
+    for (const [name, collection] of Object.entries(step.collections ?? {})) {
+      if (collection.items.length === 0) console.log(`    ${name}: (empty)`);
+      collection.items.forEach((item, index) => console.log(`    ${name}[${index}]: ${item.relativePath} (${item.sizeBytes} bytes)`));
+    }
+  }
   if (summary.error) console.log(`  error: ${summary.error.code}: ${summary.error.message}`);
 }
 
+function describeValue(value: { kind: string; semantic: string; formats?: readonly string[]; containsProtein?: boolean }): string {
+  const formats = value.formats && value.formats.length > 0 ? ` ${value.formats.join("|")}` : "";
+  return `${value.kind} ${value.semantic}${formats}${value.containsProtein ? " (protein)" : ""}`;
+}
+
+function cardinalityText(minItems: number, maxItems?: number): string {
+  return minItems === maxItems ? `exactly ${minItems}` : `${minItems}..${maxItems ?? "n"}`;
+}
+
 function planText(plan: WorkflowPlan): string {
+  if (plan.schemaVersion === 2) {
+    const lines = [`Plan ${plan.planId}`, `Workflow ${plan.apiVersion}`, `Workflow sha256 ${plan.workflowSha256}`];
+    for (const [name, input] of Object.entries(plan.inputs)) {
+      const shown = input.descriptor.kind === "file" ? input.value : `${input.descriptor.semantic} value (${input.sizeBytes} bytes)`;
+      lines.push(`  input ${name}: ${shown} [${describeValue(input.descriptor)}; ${input.sizeBytes} bytes; sha256 ${input.sha256.slice(0, 12)}]`);
+    }
+    for (const step of plan.steps) {
+      lines.push(`  step ${step.id}: ${step.uses} (${step.mode}; contract ${step.operationContractFingerprint.slice(0, 12)})`);
+      for (const output of step.outputs) {
+        lines.push(`    output ${output.name}: ${describeValue(output.value)}, ${cardinalityText(output.minItems, output.maxItems)} item(s)`);
+      }
+      const supplied = Object.entries(step.parameters.supplied);
+      if (supplied.length > 0) lines.push(`    parameters: ${supplied.map(([k, v]) => `${k}=${v}`).join(" ")}`);
+      if (step.parameters.deferred.length > 0) {
+        lines.push(`    decided at run time (not approved as values): ${step.parameters.deferred.join(", ")}`);
+      }
+      const group = plan.companions.find((entry) => entry.stepId === step.id);
+      for (const file of group?.files ?? []) {
+        lines.push(`    companion ${file.id}: ${file.sourcePath} (${file.sizeBytes} bytes; sha256 ${file.sha256.slice(0, 12)})`);
+      }
+    }
+    return lines.join("\n");
+  }
   const lines = [`Plan ${plan.planId}`, `Workflow sha256 ${plan.workflowSha256}`];
   for (const [name, input] of Object.entries(plan.inputs)) {
     const detail = input.format ? ` (${input.format}, ${input.sizeBytes} bytes)` : "";
@@ -201,8 +243,28 @@ export function registerWorkflowCommand(program: Command): void {
     .command("schema")
     .description("Print the workflow YAML JSON Schema and operation contracts")
     .option("--json", "print JSON")
-    .action(() => {
-      console.log(JSON.stringify({ schema: workflowJsonSchema(), operations: workflowOperationCatalog() }, null, 2));
+    .option("--api-version <version>", `workflow language version (${WORKFLOW_API_VERSIONS.join(", ")})`)
+    .action((options: WorkflowJsonOptions & { apiVersion?: string }) => {
+      try {
+        if (options.apiVersion !== undefined && !(WORKFLOW_API_VERSIONS as readonly string[]).includes(options.apiVersion)) {
+          throw new MoldeskError({
+            code: "INVALID_WORKFLOW_API_VERSION",
+            message: `Unsupported workflow API version "${options.apiVersion}".`,
+            remediation: `Use one of: ${WORKFLOW_API_VERSIONS.join(", ")}.`,
+          });
+        }
+        const requested = (options.apiVersion ?? WORKFLOW_API_VERSION_V1ALPHA1) as WorkflowApiVersion;
+        const schemas = Object.fromEntries(WORKFLOW_API_VERSIONS.map((version) => [version, workflowJsonSchema({ apiVersion: version })]));
+        console.log(
+          JSON.stringify(
+            { schema: schemas[requested], schemas, operations: workflowOperationCatalog() },
+            null,
+            2,
+          ),
+        );
+      } catch (error) {
+        reportFailure(error, true);
+      }
     });
 
   workflow
@@ -220,7 +282,8 @@ export function registerWorkflowCommand(program: Command): void {
               {
                 status: "ok",
                 valid: true,
-                order: result.steps.map((step) => step.id),
+                apiVersion: result.apiVersion,
+                order: (result.stepsV2 ?? result.steps).map((step) => step.id),
                 edges: result.edges,
                 diagnostics: result.diagnostics,
               },
@@ -229,7 +292,7 @@ export function registerWorkflowCommand(program: Command): void {
             ),
           );
         } else {
-          console.log(`${file}: valid workflow (${result.steps.map((step) => step.id).join(" → ")}).`);
+          console.log(`${file}: valid workflow (${(result.stepsV2 ?? result.steps).map((step) => step.id).join(" → ")}).`);
         }
       } catch (error) {
         reportFailure(error, options.json);
@@ -241,10 +304,10 @@ export function registerWorkflowCommand(program: Command): void {
     .description("Resolve inputs and print a deterministic execution plan")
     .option("--input <name=value>", "set a workflow input (repeatable)", (value: string, previous: string[]) => [...previous, value], [] as string[])
     .option("--json", "print JSON")
-    .action((file: string, options: WorkflowPlanOptions) => {
+    .action(async (file: string, options: WorkflowPlanOptions) => {
       try {
         const source = readWorkflowSource(file);
-        const result = planWorkflow(source, {
+        const result = await planWorkflow(source, {
           inputs: parseInputValues(options.input),
           cwd: process.cwd(),
         });
@@ -350,7 +413,7 @@ export function registerWorkflowCommand(program: Command): void {
       try {
         const artifacts = await getWorkflowArtifacts(runId);
         if (options.json) console.log(JSON.stringify({ status: "ok", runId, artifacts }, null, 2));
-        else for (const artifact of artifacts) console.log(`${artifact.id}\t${artifact.type}\t${artifact.path}`);
+        else for (const artifact of artifacts) console.log(`${artifact.id}\t${artifact.type}\t${artifact.outputName !== undefined ? `${artifact.outputName}[${artifact.outputIndex}]\t` : ""}${artifact.path}`);
       } catch (error) {
         reportFailure(error, options.json);
       }

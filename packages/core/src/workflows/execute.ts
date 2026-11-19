@@ -10,19 +10,38 @@ import { MoldeskError } from "../errors.js";
 import { digest, sha256File } from "../hash.js";
 import { VERSION } from "../version.js";
 import {
-  resolveWorkflowModelRequirement,
+  atomicWrite,
+  cacheDirectory,
+  canonicalWorkspaceSource,
+  errorInfo,
+  sha256FileSync,
+  verifyManagedFile,
+  verifyModelRequirement,
+  workflowError,
+} from "./managed-files.js";
+import {
   type WorkflowModelRequirement,
   type WorkflowPlan,
+  type WorkflowPlanV1,
+  type WorkflowPlanV2,
   type WorkflowPlanStep,
   type WorkflowResolvedInput,
 } from "./compiler.js";
+import type { WorkflowValueType } from "./operations.js";
 import { executeWorkflowModelStep, getWorkflowExecutionPolicies } from "./model-step.js";
-import { getWorkflowOperation } from "./operations.js";
+import { defaultWorkflowOperationCatalog } from "./operations.js";
+import { runNativePlan, stageNativeRunDirectory } from "./native-run.js";
+import { verifyWorkflowPlanBindings } from "./plan-compatibility.js";
+import { WORKFLOW_API_VERSION_V1ALPHA1 } from "./versions.js";
+import { getToolHandler } from "./tool-handlers.js";
 import {
   WorkflowStore,
   type RunOwner,
   type WorkflowArtifactRecord,
+  isNativeAttemptOutputs,
   type WorkflowAttemptOutputs,
+  type WorkflowNativeCollection,
+  type WorkflowNativeGroup,
   type WorkflowAttemptRecord,
   type WorkflowCacheFile,
   type NewWorkflowArtifact,
@@ -61,6 +80,10 @@ export interface WorkflowStepSummary {
   attempt: number;
   error?: WorkflowErrorInfo;
   outputs?: Record<string, WorkflowStepOutput>;
+  /** Native steps: every output collection with its descriptor and all items (empty collections included). */
+  collections?: Record<string, WorkflowNativeCollection>;
+  /** Native steps: verified groups as durable `{collection, index}` member references. */
+  groups?: WorkflowNativeGroup[];
   /** The child model run behind a model step's attempt, for its logs and full outputs. */
   childRunId?: string;
 }
@@ -93,10 +116,6 @@ export interface WorkflowStatusView {
 
 const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
-function workflowError(code: string, message: string, remediation: string, details?: Record<string, unknown>): MoldeskError {
-  return new MoldeskError({ code, message, remediation, details });
-}
-
 function cancellationError(): MoldeskError {
   return workflowError(
     "WORKFLOW_RUN_CANCELLED",
@@ -116,43 +135,6 @@ function createRunId(): string {
   return `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID()}`;
 }
 
-function errorInfo(error: unknown, fallbackCode: string): WorkflowErrorInfo {
-  if (error instanceof MoldeskError) return { code: error.code, message: error.message };
-  return { code: fallbackCode, message: error instanceof Error ? error.message : String(error) };
-}
-
-/** Rechecks the installed model binding against the plan before any paid/slow work starts. */
-function verifyModelRequirement(planned: WorkflowModelRequirement, paths: MoldeskPaths): void {
-  const resolution = resolveWorkflowModelRequirement(planned.name, paths);
-  const current = resolution.requirement;
-  if (!current || resolution.diagnostics.length > 0) {
-    throw workflowError(
-      "WORKFLOW_MODEL_INSTALLATION_MISMATCH",
-      resolution.diagnostics[0]?.message ?? `${planned.name} is no longer available.`,
-      "Reinstall the matching model, then plan and approve the workflow again.",
-      { diagnostics: resolution.diagnostics },
-    );
-  }
-  if (
-    current.installationId !== planned.installationId ||
-    current.manifestSha256 !== planned.manifestSha256 ||
-    current.runtime.fingerprint !== planned.runtime.fingerprint ||
-    current.environmentFingerprint !== planned.environmentFingerprint
-  ) {
-    throw workflowError(
-      "WORKFLOW_MODEL_INSTALLATION_MISMATCH",
-      `The installed ${planned.name} environment changed after planning.`,
-      "Plan and approve the workflow again against the current installation.",
-    );
-  }
-}
-
-function atomicWrite(file: string, contents: string): void {
-  const temporary = `${file}.tmp-${process.pid}-${randomUUID()}`;
-  fs.writeFileSync(temporary, contents, { mode: 0o600 });
-  fs.renameSync(temporary, file);
-}
-
 function extensionFor(format: string | undefined): string {
   if (format === "pdb") return ".pdb";
   if (format === "mmcif") return ".cif";
@@ -166,47 +148,6 @@ function stageInputRelativePath(name: string, input: WorkflowResolvedInput): str
 
 function stagedInputsPath(runDir: string): string {
   return path.join(runDir, "inputs.json");
-}
-
-function canonicalWorkspaceSource(value: string, workspaceRoot: string, name: string): string {
-  const root = path.resolve(workspaceRoot);
-  let rootReal: string;
-  try {
-    if (!fs.statSync(root).isDirectory()) throw new Error("not a directory");
-    rootReal = fs.realpathSync(root);
-  } catch {
-    throw workflowError(
-      "WORKFLOW_WORKSPACE_NOT_FOUND",
-      `Workspace root not found: ${root}.`,
-      "Restart Studio against an existing workspace directory.",
-    );
-  }
-  const absolute = path.resolve(value);
-  if (!isWithinRoot(root, absolute) && !isWithinRoot(rootReal, absolute)) {
-    throw workflowError(
-      "WORKFLOW_INPUT_OUTSIDE_WORKSPACE",
-      `Workflow input "${name}" resolves outside the workspace: ${absolute}.`,
-      "Choose an input inside the configured Studio workspace.",
-    );
-  }
-  let real: string;
-  try {
-    real = fs.realpathSync(absolute);
-  } catch {
-    throw workflowError(
-      "INPUT_NOT_FOUND",
-      `Workflow input "${name}" is missing: ${absolute}.`,
-      "Restore the input file and plan the workflow again.",
-    );
-  }
-  if (!isWithinRoot(rootReal, real)) {
-    throw workflowError(
-      "WORKFLOW_INPUT_OUTSIDE_WORKSPACE",
-      `Workflow input "${name}" escapes the workspace through a symlink: ${real}.`,
-      "Choose an input inside the configured Studio workspace.",
-    );
-  }
-  return real;
 }
 
 function stageRunDirectory(
@@ -263,11 +204,6 @@ function stageRunDirectory(
 
   atomicWrite(stagedInputsPath(runDir), `${JSON.stringify(staged, null, 2)}\n`);
   return staged;
-}
-
-function sha256FileSync(file: string): string {
-  // Staging is bounded by the planner's input limits; a sync hash keeps staging atomic and simple.
-  return createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 }
 
 /**
@@ -328,54 +264,8 @@ async function loadStagedInputs(runDir: string, plan: WorkflowPlan): Promise<Rec
   return staged;
 }
 
-async function verifyManagedFile(
-  runDir: string,
-  relativePath: string,
-  expected: { sha256: string; sizeBytes: number },
-): Promise<string> {
-  const root = path.resolve(runDir);
-  const absolute = path.resolve(root, relativePath);
-  const outside = (): MoldeskError =>
-    workflowError(
-      "WORKFLOW_ARTIFACT_OUTSIDE_RUN",
-      `Artifact escapes the run directory: ${relativePath}.`,
-      "Start a new run from a fresh approval; do not reuse this run directory.",
-    );
-  if (!isWithinRoot(root, absolute)) throw outside();
-  const damaged = (what: string): MoldeskError =>
-    workflowError(
-      "WORKFLOW_ARTIFACT_DAMAGED",
-      `Artifact ${what}: ${relativePath}.`,
-      "Start a new run from a fresh approval; this run's outputs can no longer be trusted.",
-    );
-  let stat: fs.Stats;
-  try {
-    stat = fs.lstatSync(absolute);
-  } catch {
-    throw damaged("is missing");
-  }
-  if (stat.isSymbolicLink() || !stat.isFile()) throw damaged("is not a regular file");
-  let realRoot: string;
-  let realFile: string;
-  try {
-    realRoot = fs.realpathSync(root);
-    realFile = fs.realpathSync(absolute);
-  } catch {
-    throw damaged("is missing");
-  }
-  if (!isWithinRoot(realRoot, realFile)) throw outside();
-  if (stat.size !== expected.sizeBytes) throw damaged("size changed");
-  const sha256 = await sha256File(absolute);
-  if (sha256 !== expected.sha256) throw damaged("hash changed");
-  return absolute;
-}
-
 function outputPath(runDir: string, output: WorkflowStepOutput): string {
   return path.resolve(runDir, output.relativePath);
-}
-
-function cacheDirectory(paths: MoldeskPaths, cacheKey: string): string {
-  return path.join(paths.cache, "workflows", cacheKey);
 }
 
 function cacheKeyFor(step: WorkflowPlanStep, bindings: Record<string, WorkflowStageInput>): string {
@@ -499,70 +389,27 @@ function inputPath(bindings: Record<string, WorkflowStageInput>, port: string, r
   return outputPath(runDir, value);
 }
 
-function hasProteinChain(parsed: Awaited<ReturnType<typeof parseStructure>>): boolean {
-  return parsed.chains.some((chain) => chain.residues.some((residue) => residue.kind === "protein"));
-}
-
-async function executeImport(
+/** Runs a legacy-language tool through its registered handler; singular outputs keep their historical shape. */
+async function executeLegacyTool(
+  entry: NonNullable<ReturnType<ReturnType<typeof defaultWorkflowOperationCatalog>["resolve"]>>,
   runDir: string,
   step: WorkflowPlanStep,
   attemptDir: string,
   bindings: Record<string, WorkflowStageInput>,
   signal: AbortSignal,
 ): Promise<WorkflowAttemptOutputs> {
-  const file = inputPath(bindings, "file", runDir);
-  const bound = bindings["file"]!;
-  const input = readStructureInput(file);
-  if (input.sha256 !== bound.sha256) {
-    throw workflowError(
-      "WORKFLOW_ARTIFACT_DAMAGED",
-      `Structure input hash changed for step "${step.id}".`,
-      "Start a new run from a fresh approval.",
-    );
+  if (entry.contract.kind !== "tool") throw workflowError("WORKFLOW_OPERATION_UNKNOWN", `Step "${step.id}" is not a tool operation.`, "Use a supported workflow operation.");
+  const handler = getToolHandler(entry.contract.execution.handler);
+  const inputs = Object.fromEntries(Object.keys(bindings).map((port) => [port, { path: inputPath(bindings, port, runDir), sha256: bindings[port]!.sha256 }]));
+  const produced = await handler.run({ stepId: step.id, inputs, attemptDir, signal });
+  const ports = entry.ports[WORKFLOW_API_VERSION_V1ALPHA1]!.outputs;
+  const outputs: Record<string, WorkflowStepOutput> = {};
+  for (const [name, out] of Object.entries(produced)) {
+    const port = ports.find((candidate) => candidate.name === name);
+    if (!port?.legacyType) throw workflowError("WORKFLOW_MODEL_OUTPUT_INVALID", `Handler produced undeclared output "${name}".`, "Repair the tool handler.");
+    outputs[name] = await stageFile(runDir, attemptDir, name, port.legacyType, out.legacyFormat, out.path, out.extension);
   }
-  const parsed = await parseStructure(input);
-  if (!hasProteinChain(parsed)) {
-    throw workflowError(
-      "WORKFLOW_STRUCTURE_NO_PROTEIN",
-      `Structure for step "${step.id}" contains no protein chain.`,
-      "Import a PDB/mmCIF file with at least one protein chain.",
-    );
-  }
-  if (signal.aborted) throw cancellationError();
-  const output = await stageFile(
-    runDir,
-    attemptDir,
-    "structure",
-    "protein_structure",
-    input.format,
-    file,
-    extensionFor(input.format),
-  );
-  return { outputs: { structure: output } };
-}
-
-async function executeAnalysis(
-  runDir: string,
-  attemptDir: string,
-  bindings: Record<string, WorkflowStageInput>,
-  signal: AbortSignal,
-): Promise<WorkflowAttemptOutputs> {
-  const structure = inputPath(bindings, "structure", runDir);
-  const envelope = await analyzeStructureFile(structure);
-  if (signal.aborted) throw cancellationError();
-  fs.mkdirSync(attemptDir, { recursive: true });
-  const reportPath = path.join(attemptDir, "report.json");
-  atomicWrite(reportPath, `${JSON.stringify(envelope, null, 2)}\n`);
-  const output = await stageFile(
-    runDir,
-    attemptDir,
-    "report",
-    "json",
-    "json",
-    reportPath,
-    ".json",
-  );
-  return { outputs: { report: output } };
+  return { outputs };
 }
 
 function latestStatusByStep(store: WorkflowStore, runId: string, stepIds: readonly string[]): Map<string, WorkflowAttemptRecord> {
@@ -584,13 +431,18 @@ function summaryFor(store: WorkflowStore, paths: MoldeskPaths, run: WorkflowRunR
   const steps = plan.steps.map((step) => {
     const attempt = latest.get(step.id);
     const childRunId = attempt?.childRunId ?? attempt?.outputs?.childRunId;
+    const stored = attempt?.outputs;
     return {
       id: step.id,
       uses: step.uses,
       status: attempt?.status ?? "pending",
       attempt: attempt?.attemptNumber ?? 0,
       ...(attempt?.error ? { error: attempt.error } : {}),
-      ...(attempt?.outputs ? { outputs: attempt.outputs.outputs } : {}),
+      ...(stored && isNativeAttemptOutputs(stored)
+        ? { collections: stored.outputs, groups: stored.groups }
+        : stored
+          ? { outputs: stored.outputs }
+          : {}),
       ...(childRunId ? { childRunId } : {}),
     } satisfies WorkflowStepSummary;
   });
@@ -606,10 +458,17 @@ function summaryFor(store: WorkflowStore, paths: MoldeskPaths, run: WorkflowRunR
   };
 }
 
+type StoredPlanRecord = NonNullable<ReturnType<WorkflowStore["getPlan"]>>;
+
+/** Reads a stored plan (either shape) through the strict stored-plan reader; unknown shapes already throw there. */
+function getExecutablePlan(store: WorkflowStore, planId: string): StoredPlanRecord | undefined {
+  return store.getPlan(planId);
+}
+
 function writeManifest(store: WorkflowStore, paths: MoldeskPaths, runId: string): void {
   const run = store.getRun(runId);
   if (!run) return;
-  const planRecord = store.getPlan(run.planId);
+  const planRecord = getExecutablePlan(store, run.planId);
   if (!planRecord) return;
   const summary = summaryFor(store, paths, run, planRecord.plan);
   atomicWrite(
@@ -678,7 +537,7 @@ export function submitWorkflowRun(
         runDir: workflowRunDirectory(paths, approval.runId),
       };
     }
-    const planRecord = store.getPlan(approval.planId);
+    const planRecord = getExecutablePlan(store, approval.planId);
     if (!planRecord) {
       throw workflowError(
         "WORKFLOW_PLAN_NOT_FOUND",
@@ -686,13 +545,31 @@ export function submitWorkflowRun(
         "Plan the workflow again.",
       );
     }
+    // Shape-2: contract/preset/implementation drift and handler availability are refused before the
+    // approval is consumed or anything is staged.
+    if (planRecord.plan.schemaVersion === 2) {
+      verifyWorkflowPlanBindings(planRecord.plan);
+      for (const step of planRecord.plan.steps) {
+        if (step.contract.kind === "tool") getToolHandler(step.contract.execution.handler);
+      }
+    }
     for (const requirement of planRecord.plan.requirements) {
       if (requirement.model) verifyModelRequirement(requirement.model, paths);
     }
 
     const runId = createRunId();
     const runDir = workflowRunDirectory(paths, runId);
-    stageRunDirectory(runDir, planRecord, options.workspaceRoot);
+    try {
+      if (planRecord.plan.schemaVersion === 2) {
+        stageNativeRunDirectory(runDir, { source: planRecord.source, plan: planRecord.plan }, options.workspaceRoot);
+      } else {
+        stageRunDirectory(runDir, { source: planRecord.source, plan: planRecord.plan }, options.workspaceRoot);
+      }
+    } catch (error) {
+      // Only this submission's private directory is removed; the approval stays unconsumed.
+      fs.rmSync(runDir, { recursive: true, force: true });
+      throw error;
+    }
     const claimed = store.claimRun(
       approvalId,
       runId,
@@ -747,7 +624,7 @@ export async function executeWorkflowRun(
         "Check the run ID and try again.",
       );
     }
-    const planRecord = store.getPlan(run.planId);
+    const planRecord = getExecutablePlan(store, run.planId);
     if (!planRecord) {
       throw workflowError(
         "WORKFLOW_PLAN_NOT_FOUND",
@@ -775,13 +652,30 @@ export async function executeWorkflowRun(
     }
 
     const runDir = workflowRunDirectory(paths, runId);
-    const externalInputs = await loadStagedInputs(runDir, planRecord.plan);
+    if (planRecord.plan.schemaVersion === 2) {
+      const outcome = await runNativePlan({
+        store,
+        paths,
+        runId,
+        runDir,
+        plan: planRecord.plan,
+        cacheEnabled: planRecord.cacheEnabled,
+        owner,
+        signal: controller.signal,
+        options,
+      });
+      store.finishRun(runId, outcome.cancelled ? "cancelled" : outcome.failure ? "failed" : "succeeded", outcome.failure, owner.id);
+      writeManifest(store, paths, runId);
+      return summaryFor(store, paths, store.getRun(runId)!, planRecord.plan);
+    }
+    const legacyPlan: WorkflowPlanV1 = planRecord.plan;
+    const externalInputs = await loadStagedInputs(runDir, legacyPlan);
     const outputsByStep = new Map<string, Record<string, WorkflowStepOutput>>();
     let failure: WorkflowErrorInfo | undefined;
     let cancelled = false;
     const blocked = new Set<string>();
 
-    for (const step of planRecord.plan.steps) {
+    for (const step of legacyPlan.steps) {
       if (cancelled || controller.signal.aborted || store.isCancelRequested(runId)) {
         cancelled = true;
         store.skipStep(runId, step.id, "The run was cancelled.", owner.id);
@@ -838,7 +732,7 @@ export async function executeWorkflowRun(
         });
       }
 
-      const model = planRecord.plan.requirements.find((requirement) => requirement.stepId === step.id)?.model;
+      const model = legacyPlan.requirements.find((requirement) => requirement.stepId === step.id)?.model;
       const bindings = resolveBindings(step, externalInputs, outputsByStep);
       await verifyUpstreamBindings(step, bindings, runDir);
       const reusePending = previous?.status === "pending";
@@ -866,34 +760,35 @@ export async function executeWorkflowRun(
         const cached = store.getCache(cacheKey);
         if (cached) {
           let outputs: Record<string, WorkflowStepOutput> | undefined;
+          const cacheEntry = defaultWorkflowOperationCatalog().resolve(step.uses, WORKFLOW_API_VERSION_V1ALPHA1);
+          const cacheHandler = cacheEntry?.contract.kind === "tool" ? getToolHandler(cacheEntry.contract.execution.handler) : undefined;
           try {
             const staged: Record<string, WorkflowStepOutput> = {};
             const cacheDir = cacheDirectory(paths, cacheKey);
             for (const file of cached.files) {
               const source = await verifyManagedFile(cacheDir, file.relativeName, file);
               let sourceFile = source;
-              if (step.uses === "moldesk/structure-analysis@1") {
-                // Re-materialize the report so its provenance names this run's verified input.
-                const envelope = JSON.parse(fs.readFileSync(source, "utf8")) as {
-                  input?: { path?: string; format?: string; sha256?: string };
-                };
-                const currentInput = inputPath(bindings, "structure", runDir);
-                envelope.input = { ...(envelope.input ?? {}), path: currentInput };
-                const materialized = path.join(attemptDir, `${file.output}${extensionFor(file.format)}`);
-                fs.mkdirSync(path.dirname(materialized), { recursive: true });
-                atomicWrite(materialized, `${JSON.stringify(envelope, null, 2)}\n`);
-                sourceFile = materialized;
+              if (cacheHandler?.rematerializeCacheHit) {
+                // Re-materialize so a report's provenance names this run's verified input.
+                sourceFile = cacheHandler.rematerializeCacheHit({
+                  stepId: step.id,
+                  output: file.output,
+                  cachedPath: source,
+                  inputs: Object.fromEntries(Object.keys(bindings).map((port) => [port, { path: inputPath(bindings, port, runDir), sha256: bindings[port]!.sha256 }])),
+                  attemptDir,
+                  extension: extensionFor(file.format),
+                });
               }
               const output = await stageFile(
                 runDir,
                 attemptDir,
                 file.output,
-                file.type,
+                file.type as WorkflowValueType, // legacy cache rows only ever hold historical tokens
                 file.format,
                 sourceFile,
                 extensionFor(file.format),
               );
-              if (step.uses !== "moldesk/structure-analysis@1" && output.sha256 !== file.sha256) {
+              if (!cacheHandler?.rematerializeCacheHit && output.sha256 !== file.sha256) {
                 throw new Error("cache copy hash mismatch");
               }
               staged[file.output] = output;
@@ -923,11 +818,10 @@ export async function executeWorkflowRun(
       try {
         if (model) verifyModelRequirement(model, paths);
         let result: WorkflowAttemptOutputs;
-        if (step.uses === "moldesk/import-structure@1") {
-          result = await executeImport(runDir, step, attemptDir, bindings, controller.signal);
-        } else if (step.uses === "moldesk/structure-analysis@1") {
-          result = await executeAnalysis(runDir, attemptDir, bindings, controller.signal);
-        } else if (model && getWorkflowOperation(step.uses)?.requirements.model === model.name) {
+        const entry = defaultWorkflowOperationCatalog().resolve(step.uses, WORKFLOW_API_VERSION_V1ALPHA1);
+        if (entry?.mode === "tool") {
+          result = await executeLegacyTool(entry, runDir, step, attemptDir, bindings, controller.signal);
+        } else if (entry?.mode === "preset" && model) {
           result = await executeWorkflowModelStep(
             { step, requirement: model, runDir, attemptDir, bindings },
             { ...options, paths, signal: controller.signal },
@@ -1054,7 +948,7 @@ function checkResumable(runId: string, paths: MoldeskPaths): WorkflowRunSummary 
       throw workflowError("WORKFLOW_RUN_NOT_FOUND", `Unknown workflow run "${runId}".`, "Check the run ID.");
     }
     if (run.status === "succeeded") {
-      const plan = store.getPlan(run.planId);
+      const plan = getExecutablePlan(store, run.planId);
       if (!plan) throw workflowError("WORKFLOW_PLAN_NOT_FOUND", "Plan record is missing.", "Start a new run.");
       return summaryFor(store, paths, run, plan.plan);
     }
@@ -1157,7 +1051,7 @@ export function getWorkflowStatus(runId: string, options: { paths?: MoldeskPaths
     if (!run) {
       throw workflowError("WORKFLOW_RUN_NOT_FOUND", `Unknown workflow run "${runId}".`, "Check the run ID.");
     }
-    const planRecord = store.getPlan(run.planId);
+    const planRecord = getExecutablePlan(store, run.planId);
     if (!planRecord) {
       throw workflowError("WORKFLOW_PLAN_NOT_FOUND", "Plan record is missing.", "Start a new run.");
     }

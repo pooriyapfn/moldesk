@@ -1,16 +1,27 @@
 import Ajv from "ajv";
 import { isAlias, isMap, isScalar, isSeq, LineCounter, parseAllDocuments, type Document, type ParsedNode } from "yaml";
 import {
+  OPERATION_EXTENSION_PATTERN,
+  OPERATION_FILE_SEMANTICS,
+  type OperationValueDescriptor,
+} from "@moldesk/adapters";
+import {
   WORKFLOW_INPUT_TYPES,
-  WORKFLOW_OPERATIONS,
-  WORKFLOW_OPERATION_IDS,
+  defaultWorkflowOperationCatalog,
   type WorkflowBackend,
-  type WorkflowOperation,
+  type WorkflowOperationCatalog,
   type WorkflowOperationId,
+  type WorkflowResolvedOperation,
   type WorkflowValueType,
 } from "./operations.js";
+import {
+  WORKFLOW_API_VERSIONS,
+  WORKFLOW_API_VERSION_V1ALPHA1,
+  WORKFLOW_API_VERSION_V1ALPHA2,
+  type WorkflowApiVersion,
+} from "./versions.js";
 
-export const WORKFLOW_API_VERSION = "moldesk.ai/v1alpha1";
+export const WORKFLOW_API_VERSION = WORKFLOW_API_VERSION_V1ALPHA1;
 export const MAX_WORKFLOW_BYTES = 256 * 1024;
 
 const ID_SOURCE = "[a-z][a-z0-9_-]{0,63}";
@@ -38,6 +49,25 @@ export interface WorkflowStep {
   needs: string[];
 }
 
+/** Legacy (v1alpha1) step. The meaning of this type never changes. */
+export type WorkflowStepV1 = WorkflowStep;
+
+/** `moldesk.ai/v1alpha2` external declaration: a complete shared value descriptor. */
+export interface WorkflowInputDeclarationV2 {
+  value: OperationValueDescriptor;
+  /** Optional inputs are not supported yet; omitted `required` normalizes to true. */
+  required: true;
+}
+
+/** `moldesk.ai/v1alpha2` step. Outputs are derived from the resolved contract; there is no `outputs` field. */
+export interface WorkflowStepV2 {
+  id: string;
+  uses: string;
+  with: Record<string, string>;
+  parameters: Record<string, string>;
+  needs: string[];
+}
+
 export interface WorkflowExecution {
   backend: WorkflowBackend;
   cache: boolean;
@@ -55,6 +85,21 @@ export interface WorkflowDocument {
   };
 }
 
+export interface WorkflowDocumentV2 {
+  apiVersion: typeof WORKFLOW_API_VERSION_V1ALPHA2;
+  kind: "Workflow";
+  metadata: { name: string; version: string; description?: string };
+  spec: {
+    inputs: Record<string, WorkflowInputDeclarationV2>;
+    execution: WorkflowExecution;
+    steps: WorkflowStepV2[];
+  };
+}
+
+/** Legacy document type under its explicit name. */
+export type WorkflowDocumentV1 = WorkflowDocument;
+export type WorkflowAnyDocument = WorkflowDocument | WorkflowDocumentV2;
+
 export interface WorkflowDiagnostic {
   code: string;
   message: string;
@@ -71,7 +116,12 @@ export interface WorkflowSourcePosition {
 export interface WorkflowParseResult {
   valid: boolean;
   diagnostics: WorkflowDiagnostic[];
+  /** The parsed document when it is `v1alpha1`. */
   workflow?: WorkflowDocument;
+  /** The parsed document when it is `v1alpha2`. */
+  workflowV2?: WorkflowDocumentV2;
+  /** Either parsed document, discriminated by `apiVersion`. */
+  document?: WorkflowAnyDocument;
   /**
    * One-based source position of a field path such as `spec.steps[1].needs[0]`.
    * Falls back to the nearest existing ancestor node; empty when none is found.
@@ -95,8 +145,9 @@ export function parseWorkflowReference(value: string): WorkflowReference | null 
   return null;
 }
 
-function operationCondition(operation: WorkflowOperation): Record<string, unknown> {
-  const required = operation.inputs.filter((input) => input.required).map((input) => input.name);
+function legacyOperationCondition(operation: WorkflowResolvedOperation): Record<string, unknown> {
+  const ports = operation.ports[WORKFLOW_API_VERSION_V1ALPHA1]!;
+  const required = ports.inputs.filter((input) => input.required).map((input) => input.name);
   return {
     if: { properties: { uses: { const: operation.uses } }, required: ["uses"] },
     then: {
@@ -106,15 +157,40 @@ function operationCondition(operation: WorkflowOperation): Record<string, unknow
           additionalProperties: false,
           ...(required.length > 0 ? { required } : {}),
           properties: Object.fromEntries(
-            operation.inputs.map((input) => [input.name, { type: "string", pattern: REFERENCE_PATTERN }]),
+            ports.inputs.map((input) => [input.name, { type: "string", pattern: REFERENCE_PATTERN }]),
           ),
         },
         outputs: {
           type: "object",
           additionalProperties: false,
-          required: operation.outputs.map((output) => output.name),
+          required: ports.outputs.map((output) => output.name),
+          properties: Object.fromEntries(ports.outputs.map((output) => [output.name, { const: output.legacyType }])),
+        },
+      },
+    },
+  };
+}
+
+function nativeOperationCondition(operation: WorkflowResolvedOperation): Record<string, unknown> {
+  const ports = operation.ports[WORKFLOW_API_VERSION_V1ALPHA2]!;
+  const required = ports.inputs.filter((input) => input.required).map((input) => input.name);
+  return {
+    if: { properties: { uses: { const: operation.uses } }, required: ["uses"] },
+    then: {
+      properties: {
+        with: {
+          type: "object",
+          additionalProperties: false,
+          ...(required.length > 0 ? { required } : {}),
           properties: Object.fromEntries(
-            operation.outputs.map((output) => [output.name, { const: output.type }]),
+            ports.inputs.map((input) => [input.name, { type: "string", pattern: REFERENCE_PATTERN }]),
+          ),
+        },
+        parameters: {
+          type: "object",
+          additionalProperties: false,
+          properties: Object.fromEntries(
+            operation.contract.parameters.map((param) => [param.name, { type: "string" }]),
           ),
         },
       },
@@ -122,27 +198,78 @@ function operationCondition(operation: WorkflowOperation): Record<string, unknow
   };
 }
 
-function buildWorkflowJsonSchema(): Record<string, unknown> {
+const METADATA_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["name", "version"],
+  properties: {
+    name: { type: "string", pattern: ID_PATTERN, maxLength: 64 },
+    version: { type: "string", minLength: 1, maxLength: 64, pattern: "^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$" },
+    description: { type: "string", maxLength: 1000 },
+  },
+};
+
+const EXECUTION_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["backend"],
+  properties: {
+    backend: { const: "local" },
+    cache: { type: "boolean", default: true },
+    max_parallel: { const: 1, default: 1 },
+  },
+};
+
+const EXTENSION_PATTERN_SOURCE = String(OPERATION_EXTENSION_PATTERN).slice(1, -1);
+
+const VALUE_DESCRIPTOR_SCHEMA = {
+  oneOf: [
+    {
+      type: "object",
+      additionalProperties: false,
+      required: ["kind", "semantic", "formats"],
+      properties: {
+        kind: { const: "file" },
+        semantic: { enum: [...OPERATION_FILE_SEMANTICS] },
+        formats: {
+          type: "array",
+          minItems: 1,
+          uniqueItems: true,
+          items: { type: "string", pattern: EXTENSION_PATTERN_SOURCE },
+        },
+        containsProtein: { const: true },
+      },
+    },
+    {
+      type: "object",
+      additionalProperties: false,
+      required: ["kind", "semantic"],
+      properties: { kind: { const: "value" }, semantic: { enum: ["protein_sequence", "json"] } },
+    },
+  ],
+};
+
+function operationsFor(catalog: WorkflowOperationCatalog, version: WorkflowApiVersion): WorkflowResolvedOperation[] {
+  return catalog.list().filter((operation) => operation.apiVersions.includes(version));
+}
+
+function buildWorkflowJsonSchema(
+  catalog: WorkflowOperationCatalog,
+  version: WorkflowApiVersion,
+): Record<string, unknown> {
+  const operations = operationsFor(catalog, version);
+  const legacy = version === WORKFLOW_API_VERSION_V1ALPHA1;
   return {
     $schema: "http://json-schema.org/draft-07/schema#",
-    $id: `https://moldesk.dev/schemas/workflows/${WORKFLOW_API_VERSION}`,
+    $id: `https://moldesk.dev/schemas/workflows/${version}`,
     title: "MoleculeDesk Workflow",
     type: "object",
     additionalProperties: false,
     required: ["apiVersion", "kind", "metadata", "spec"],
     properties: {
-      apiVersion: { const: WORKFLOW_API_VERSION },
+      apiVersion: { const: version },
       kind: { const: "Workflow" },
-      metadata: {
-        type: "object",
-        additionalProperties: false,
-        required: ["name", "version"],
-        properties: {
-          name: { type: "string", pattern: ID_PATTERN, maxLength: 64 },
-          version: { type: "string", minLength: 1, maxLength: 64, pattern: "^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$" },
-          description: { type: "string", maxLength: 1000 },
-        },
-      },
+      metadata: METADATA_SCHEMA,
       spec: {
         type: "object",
         additionalProperties: false,
@@ -151,41 +278,39 @@ function buildWorkflowJsonSchema(): Record<string, unknown> {
           inputs: {
             type: "object",
             propertyNames: { pattern: ID_PATTERN },
-            additionalProperties: {
-              type: "object",
-              additionalProperties: false,
-              required: ["type"],
-              properties: {
-                type: { enum: WORKFLOW_INPUT_TYPES },
-                required: { const: true, default: true },
-              },
-            },
+            additionalProperties: legacy
+              ? {
+                  type: "object",
+                  additionalProperties: false,
+                  required: ["type"],
+                  properties: {
+                    type: { enum: WORKFLOW_INPUT_TYPES },
+                    required: { const: true, default: true },
+                  },
+                }
+              : {
+                  type: "object",
+                  additionalProperties: false,
+                  required: ["value"],
+                  properties: { value: VALUE_DESCRIPTOR_SCHEMA, required: { const: true, default: true } },
+                },
           },
-          execution: {
-            type: "object",
-            additionalProperties: false,
-            required: ["backend"],
-            properties: {
-              backend: { const: "local" },
-              cache: { type: "boolean", default: true },
-              max_parallel: { const: 1, default: 1 },
-            },
-          },
+          execution: EXECUTION_SCHEMA,
           steps: {
             type: "array",
             minItems: 1,
             items: {
               type: "object",
               additionalProperties: false,
-              required: ["id", "uses", "with", "outputs"],
+              required: legacy ? ["id", "uses", "with", "outputs"] : ["id", "uses", "with"],
               properties: {
                 id: { type: "string", pattern: ID_PATTERN, maxLength: 64 },
-                uses: { enum: WORKFLOW_OPERATION_IDS },
+                uses: { enum: operations.map((operation) => operation.uses) },
                 with: { type: "object" },
-                outputs: { type: "object" },
+                ...(legacy ? { outputs: { type: "object" } } : { parameters: { type: "object", default: {} } }),
                 needs: { type: "array", items: { type: "string", pattern: ID_PATTERN }, default: [] },
               },
-              allOf: Object.values(WORKFLOW_OPERATIONS).map(operationCondition),
+              allOf: operations.map(legacy ? legacyOperationCondition : nativeOperationCondition),
             },
           },
         },
@@ -194,11 +319,42 @@ function buildWorkflowJsonSchema(): Record<string, unknown> {
   };
 }
 
-const WORKFLOW_JSON_SCHEMA = buildWorkflowJsonSchema();
-const validateWorkflowDocument = new Ajv({ allErrors: true, jsonPointers: true }).compile(WORKFLOW_JSON_SCHEMA);
+interface CompiledSchema {
+  schema: Record<string, unknown>;
+  validate: import("ajv").ValidateFunction;
+}
 
-export function workflowJsonSchema(): Record<string, unknown> {
-  return JSON.parse(JSON.stringify(WORKFLOW_JSON_SCHEMA)) as Record<string, unknown>;
+/** Compiled per immutable catalog identity and version; a different catalog never shares enums. */
+const COMPILED = new WeakMap<WorkflowOperationCatalog, Map<WorkflowApiVersion, CompiledSchema>>();
+
+function compiledSchema(catalog: WorkflowOperationCatalog, version: WorkflowApiVersion): CompiledSchema {
+  let byVersion = COMPILED.get(catalog);
+  if (!byVersion) {
+    byVersion = new Map();
+    COMPILED.set(catalog, byVersion);
+  }
+  let compiled = byVersion.get(version);
+  if (!compiled) {
+    const schema = buildWorkflowJsonSchema(catalog, version);
+    compiled = { schema, validate: new Ajv({ allErrors: true, jsonPointers: true }).compile(schema) };
+    byVersion.set(version, compiled);
+  }
+  return compiled;
+}
+
+export interface WorkflowSchemaOptions {
+  apiVersion?: WorkflowApiVersion;
+  catalog?: WorkflowOperationCatalog;
+}
+
+/** Detached copy of the draft-07 schema. No arguments returns the legacy `v1alpha1` schema. */
+export function workflowJsonSchema(options: WorkflowSchemaOptions = {}): Record<string, unknown> {
+  const version = options.apiVersion ?? WORKFLOW_API_VERSION_V1ALPHA1;
+  if (!(WORKFLOW_API_VERSIONS as readonly string[]).includes(version)) {
+    throw new Error(`Unsupported workflow API version: ${String(version)}.`);
+  }
+  const compiled = compiledSchema(options.catalog ?? defaultWorkflowOperationCatalog(), version);
+  return JSON.parse(JSON.stringify(compiled.schema)) as Record<string, unknown>;
 }
 
 function pathText(parts: readonly string[]): string {
@@ -341,7 +497,55 @@ function normalizeWorkflow(value: Record<string, unknown>): WorkflowDocument {
   };
 }
 
-export function parseWorkflowDocument(source: string): WorkflowParseResult {
+function normalizeWorkflowV2(value: Record<string, unknown>): WorkflowDocumentV2 {
+  const metadata = value["metadata"] as Record<string, unknown>;
+  const spec = value["spec"] as Record<string, unknown>;
+  const execution = spec["execution"] as Record<string, unknown>;
+  const inputs = spec["inputs"] as Record<string, { value: OperationValueDescriptor }>;
+  const steps = spec["steps"] as Array<{
+    id: string;
+    uses: string;
+    with: Record<string, string>;
+    parameters?: Record<string, string>;
+    needs?: string[];
+  }>;
+  return {
+    apiVersion: WORKFLOW_API_VERSION_V1ALPHA2,
+    kind: "Workflow",
+    metadata: {
+      name: String(metadata["name"]),
+      version: String(metadata["version"]),
+      ...(metadata["description"] !== undefined ? { description: String(metadata["description"]) } : {}),
+    },
+    spec: {
+      inputs: Object.fromEntries(
+        Object.entries(inputs).map(([name, declaration]) => [
+          name,
+          { value: JSON.parse(JSON.stringify(declaration.value)) as OperationValueDescriptor, required: true },
+        ]),
+      ),
+      execution: {
+        backend: "local",
+        cache: execution["cache"] === undefined ? true : Boolean(execution["cache"]),
+        max_parallel: 1,
+      },
+      steps: steps.map((step) => ({
+        id: step.id,
+        uses: step.uses,
+        with: { ...step.with },
+        parameters: { ...(step.parameters ?? {}) },
+        needs: step.needs ?? [],
+      })),
+    },
+  };
+}
+
+export interface ParseWorkflowOptions {
+  /** Operation catalog used to build the schema. Defaults to the bundled catalog. */
+  catalog?: WorkflowOperationCatalog;
+}
+
+export function parseWorkflowDocument(source: string, options: ParseWorkflowOptions = {}): WorkflowParseResult {
   const diagnostics: WorkflowDiagnostic[] = [];
   if (typeof source !== "string") {
     return {
@@ -438,6 +642,29 @@ export function parseWorkflowDocument(source: string): WorkflowParseResult {
     };
   }
 
+  const declaredVersion =
+    value !== null && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)["apiVersion"]
+      : undefined;
+  if (declaredVersion !== undefined && !(WORKFLOW_API_VERSIONS as readonly unknown[]).includes(declaredVersion)) {
+    const node = locate(document.contents, ["apiVersion"]);
+    return {
+      valid: false,
+      diagnostics: [
+        {
+          code: "WORKFLOW_INVALID_VALUE",
+          message: `apiVersion: unsupported workflow apiVersion; use ${WORKFLOW_API_VERSIONS.join(" or ")}.`,
+          path: "apiVersion",
+          ...position(node, lineCounter),
+        },
+      ],
+    };
+  }
+  const version = (declaredVersion ?? WORKFLOW_API_VERSION_V1ALPHA1) as WorkflowApiVersion;
+  const { validate: validateWorkflowDocument } = compiledSchema(
+    options.catalog ?? defaultWorkflowOperationCatalog(),
+    version,
+  );
   if (!validateWorkflowDocument(value)) {
     for (const error of validateWorkflowDocument.errors ?? []) {
       if (error.keyword === "if") continue;
@@ -475,7 +702,12 @@ export function parseWorkflowDocument(source: string): WorkflowParseResult {
     }
     return {};
   };
-  return { valid: true, diagnostics, workflow: normalizeWorkflow(value as Record<string, unknown>), positionOf };
+  if (version === WORKFLOW_API_VERSION_V1ALPHA2) {
+    const workflowV2 = normalizeWorkflowV2(value as Record<string, unknown>);
+    return { valid: true, diagnostics, workflowV2, document: workflowV2, positionOf };
+  }
+  const workflow = normalizeWorkflow(value as Record<string, unknown>);
+  return { valid: true, diagnostics, workflow, document: workflow, positionOf };
 }
 
 function positionAtOffset(offset: number, lineCounter: LineCounter): { line: number; column: number } {

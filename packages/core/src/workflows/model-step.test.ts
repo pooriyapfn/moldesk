@@ -12,7 +12,7 @@ import { syntheticManifest, syntheticMetadata, throwingAdapter } from "../operat
 import { resolveWorkflowModelRequirement, type WorkflowModelRequirement, type WorkflowPlanStep } from "./compiler.js";
 import type { WorkflowStageInput } from "./execute.js";
 import { executeWorkflowModelStep, getWorkflowExecutionPolicies, type WorkflowModelStepDeps } from "./model-step.js";
-import type { WorkflowOperation } from "./operations.js";
+import { createWorkflowOperationCatalog, type WorkflowOperation } from "./operations.js";
 
 const SEQUENCE = "TTCCPSIVARSNFNVCRLPGTPEAICATYTGCIIIPGATCPGDYAN";
 const scratch: string[] = [];
@@ -586,8 +586,11 @@ describe("getWorkflowExecutionPolicies", () => {
 
   it("fails explicitly for unknown operations and missing descriptors without a name-based fallback", () => {
     expect(() => getWorkflowExecutionPolicies("moldesk/nope@1")).toThrow(/Unknown workflow operation/);
-    const registry = createOperationRegistry({ manifests: [], adapters: {}, tools: [] });
-    expect(() => getWorkflowExecutionPolicies("moldesk/boltz@1", { registry })).toThrow(/No shared operation contract/);
-    expect(() => getWorkflowExecutionPolicies("moldesk/import-structure@1", { registry })).toThrow(/No shared tool contract/);
+    const catalog = createWorkflowOperationCatalog({
+      registry: createOperationRegistry({ manifests: [], adapters: {}, tools: [] }),
+      adapters: {},
+    });
+    expect(() => getWorkflowExecutionPolicies("moldesk/boltz@1", { catalog })).toThrow(/Unknown workflow operation/);
+    expect(() => getWorkflowExecutionPolicies("moldesk/import-structure@1", { catalog })).toThrow(/Unknown workflow operation/);
   });
 });

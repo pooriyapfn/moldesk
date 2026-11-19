@@ -7,7 +7,9 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { getMoldeskPaths } from "@moldesk/runtime";
 import { MoldeskError } from "../errors.js";
-import { planWorkflow } from "./compiler.js";
+import { installFakeModel } from "../testSupport/operation-fixture.js";
+import { planWorkflow, type WorkflowPlanV2 } from "./compiler.js";
+import { computeWorkflowPlanIdV2 } from "./plan-compatibility.js";
 import { WorkflowStore } from "./store.js";
 
 const require = createRequire(import.meta.url);
@@ -28,17 +30,17 @@ afterEach(() => {
   for (const dir of temporaries.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
-function examplePlan(paths: ReturnType<typeof tempPaths>) {
+async function examplePlan(paths: ReturnType<typeof tempPaths>) {
   const source = fs.readFileSync(path.join(EXAMPLES, "structure-analysis.yaml"), "utf8");
-  const result = planWorkflow(source, { inputs: { structure: FIXTURE }, paths });
+  const result = await planWorkflow(source, { inputs: { structure: FIXTURE }, paths });
   expect(result.valid, JSON.stringify(result.diagnostics)).toBe(true);
   return { source, plan: result.plan! };
 }
 
 describe("WorkflowStore", () => {
-  it("persists plans, consumes one approval exactly once and appends ordered events", () => {
+  it("persists plans, consumes one approval exactly once and appends ordered events", async () => {
     const paths = tempPaths();
-    const { source, plan } = examplePlan(paths);
+    const { source, plan } = await examplePlan(paths);
     const approvalId = (() => {
       const store = WorkflowStore.open(paths);
       try {
@@ -85,11 +87,11 @@ describe("WorkflowStore", () => {
     }
   });
 
-  it("stores the exact accepted workflow bytes for later approval and execution", () => {
+  it("stores the exact accepted workflow bytes for later approval and execution", async () => {
     const paths = tempPaths();
     const suffix = Buffer.from("\n# café ☃\n", "utf8");
     const source = Buffer.concat([fs.readFileSync(path.join(EXAMPLES, "structure-analysis.yaml")), suffix]);
-    const planned = planWorkflow(source, { inputs: { structure: FIXTURE }, paths });
+    const planned = await planWorkflow(source, { inputs: { structure: FIXTURE }, paths });
     expect(planned.valid, JSON.stringify(planned.diagnostics)).toBe(true);
     const store = WorkflowStore.open(paths);
     try {
@@ -101,9 +103,9 @@ describe("WorkflowStore", () => {
     }
   });
 
-  it("refuses an approval claimed for a different expected plan", () => {
+  it("refuses an approval claimed for a different expected plan", async () => {
     const paths = tempPaths();
-    const { source, plan } = examplePlan(paths);
+    const { source, plan } = await examplePlan(paths);
     const store = WorkflowStore.open(paths);
     try {
       store.recordPlan(source, plan);
@@ -149,7 +151,7 @@ describe("WorkflowStore", () => {
     try {
       const columns = check.pragma("table_info(step_attempts)") as Array<{ name: string }>;
       expect(columns.map((column) => column.name)).toContain("child_run_id");
-      expect(check.pragma("user_version", { simple: true })).toBe(3);
+      expect(check.pragma("user_version", { simple: true })).toBe(4);
     } finally {
       check.close();
     }
@@ -193,7 +195,7 @@ describe("WorkflowStore", () => {
     }
     const check = new Database(file);
     try {
-      expect(check.pragma("user_version", { simple: true })).toBe(3);
+      expect(check.pragma("user_version", { simple: true })).toBe(4);
       expect(
         (check.prepare("SELECT state FROM artifact_deletions WHERE artifact_id = 'legacy-artifact'").get() as { state: string })
           .state,
@@ -212,11 +214,116 @@ describe("WorkflowStore", () => {
     }
   });
 
+  it("forward-migrates a schema-3 database: keeps artifact rows and order, nulls native columns, and allows many items per collection", async () => {
+    const paths = tempPaths();
+    const { source, plan } = await examplePlan(paths);
+    const first = WorkflowStore.open(paths);
+    first.recordPlan(source, plan);
+    const approval = first.createApproval(plan.planId);
+    const { runId } = first.claimRun(approval.approvalId, "run-1", ["import", "analyze"]);
+    first.close();
+
+    // Rebuild the pre-4 shapes by hand: UNIQUE(run_id, step_id, type, format), no payload column.
+    const file = path.join(paths.state, "workflows.sqlite");
+    const Database = require("better-sqlite3") as typeof import("better-sqlite3");
+    const old = new Database(file);
+    old.exec(`
+      DROP INDEX artifacts_legacy_unique; DROP INDEX artifacts_native_unique; DROP INDEX artifacts_run;
+      DROP TABLE artifacts;
+      CREATE TABLE artifacts (
+        artifact_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(run_id), step_id TEXT NOT NULL,
+        producer_step_id TEXT NOT NULL, type TEXT NOT NULL, format TEXT NOT NULL, relative_path TEXT NOT NULL,
+        sha256 TEXT NOT NULL, size_bytes INTEGER NOT NULL, created_at TEXT NOT NULL,
+        UNIQUE(run_id, step_id, type, format)
+      );
+      INSERT INTO artifacts VALUES ('${runId}:import:structure', '${runId}', 'import', 'import', 'protein_structure', 'pdb', 'steps/import/attempt-1/structure.pdb', '${"a".repeat(64)}', 5, '2025-01-01T00:00:00.000Z');
+      INSERT INTO artifacts VALUES ('${runId}:analyze:report', '${runId}', 'analyze', 'analyze', 'json', 'json', 'steps/analyze/attempt-1/report.json', '${"b".repeat(64)}', 7, '2025-01-01T00:00:01.000Z');
+      ALTER TABLE cache_entries DROP COLUMN payload_json;
+      PRAGMA user_version = 3;
+    `);
+    old.close();
+
+    const store = WorkflowStore.openFile(file);
+    try {
+      const rows = store.listArtifacts(runId);
+      expect(rows.map((row) => row.id)).toEqual([`${runId}:import:structure`, `${runId}:analyze:report`]);
+      expect(rows.every((row) => row.outputName === undefined && row.outputIndex === undefined && row.valueDescriptor === undefined)).toBe(true);
+      expect(rows[0]).toMatchObject({ type: "protein_structure", format: "pdb", sizeBytes: 5 });
+
+      // A native collection may now hold several files with the same semantic and extension.
+      const owner = { id: "owner-a", pid: process.pid, host: os.hostname() };
+      store.acquireRun(runId, owner);
+      const attempt = store.createAttempt(runId, "analyze", 2, owner);
+      const descriptor = { kind: "file" as const, semantic: "sequence" as const, formats: [".fa"] };
+      const item = (index: number) => ({
+        id: `${runId}:analyze.sequences.${index}`,
+        runId,
+        stepId: "analyze",
+        producerStepId: "analyze",
+        type: "sequence",
+        format: ".fa",
+        relativePath: `steps/analyze/attempt-2/outputs/sequences/${index}.fa`,
+        sha256: String(index).repeat(64),
+        sizeBytes: 3,
+        outputName: "sequences",
+        outputIndex: index,
+        valueDescriptor: descriptor,
+      });
+      store.finishAttempt(attempt.attemptId, "succeeded", {
+        outputs: { schemaVersion: 2, outputs: { sequences: { value: descriptor, items: [0, 1].map((i) => ({ relativePath: item(i).relativePath, sha256: item(i).sha256, sizeBytes: 3, extension: ".fa" })) }, empty: { value: descriptor, items: [] } }, groups: [] },
+        artifacts: [item(0), item(1)],
+        ownerId: owner.id,
+      });
+      const native = store.listArtifacts(runId).filter((row) => row.outputName === "sequences");
+      expect(native.map((row) => [row.id, row.outputIndex])).toEqual([
+        [`${runId}:analyze.sequences.0`, 0],
+        [`${runId}:analyze.sequences.1`, 1],
+      ]);
+      expect(native[0]!.valueDescriptor).toEqual(descriptor);
+      const outputs = store.latestAttempt(runId, "analyze")!.outputs as { outputs: Record<string, { items: unknown[] }> };
+      expect(outputs.outputs["empty"]!.items).toEqual([]); // empty collections survive the round trip
+    } finally {
+      store.close();
+    }
+    const check = new Database(file);
+    try {
+      expect(check.pragma("user_version", { simple: true })).toBe(4);
+      expect((check.pragma("table_info(cache_entries)") as Array<{ name: string }>).map((c) => c.name)).toContain("payload_json");
+    } finally {
+      check.close();
+    }
+    WorkflowStore.openFile(file).close(); // re-opening an already-migrated database is a no-op
+  });
+
+  it("publishes a whole native collection or nothing, even when a later item is invalid", async () => {
+    const paths = tempPaths();
+    const { source, plan } = await examplePlan(paths);
+    const store = WorkflowStore.open(paths);
+    try {
+      store.recordPlan(source, plan);
+      const approval = store.createApproval(plan.planId);
+      const { runId } = store.claimRun(approval.approvalId, "run-1", ["import", "analyze"]);
+      const owner = { id: "owner-a", pid: process.pid, host: os.hostname() };
+      store.acquireRun(runId, owner);
+      const attempt = store.beginAttempt(store.latestAttempt(runId, "import")!.attemptId, owner);
+      const good = {
+        id: `${runId}:import.sequences.0`, runId, stepId: "import", producerStepId: "import", type: "sequence", format: ".fa",
+        relativePath: "a/0.fa", sha256: "a".repeat(64), sizeBytes: 1, outputName: "sequences", outputIndex: 0,
+      };
+      const bad = { ...good, id: `${runId}:import.sequences.1`, outputIndex: -1 };
+      expect(() => store.finishAttempt(attempt.attemptId, "succeeded", { artifacts: [good, bad], ownerId: owner.id })).toThrow();
+      expect(store.listArtifacts(runId)).toEqual([]);
+      expect(store.latestAttempt(runId, "import")!.status).toBe("running");
+    } finally {
+      store.close();
+    }
+  });
+
   describe("transactions and ownership", () => {
     const live = () => ({ id: "owner-a", pid: process.pid, host: os.hostname() });
 
-    function queuedRun(paths: ReturnType<typeof tempPaths>) {
-      const { source, plan } = examplePlan(paths);
+    async function queuedRun(paths: ReturnType<typeof tempPaths>) {
+      const { source, plan } = await examplePlan(paths);
       const store = WorkflowStore.open(paths);
       store.recordPlan(source, plan);
       const approval = store.createApproval(plan.planId);
@@ -236,8 +343,8 @@ describe("WorkflowStore", () => {
       sizeBytes: 1,
     });
 
-    it("keeps a durable request flag for a running run with a live owner", () => {
-      const { store, runId } = queuedRun(tempPaths());
+    it("keeps a durable request flag for a running run with a live owner", async () => {
+      const { store, runId } = await queuedRun(tempPaths());
       try {
         store.acquireRun(runId, live());
         const run = store.requestCancel(runId);
@@ -248,8 +355,8 @@ describe("WorkflowStore", () => {
       }
     });
 
-    it("cancels an interrupted or dead-owner run directly and closes its open attempts", () => {
-      const { store, runId } = queuedRun(tempPaths());
+    it("cancels an interrupted or dead-owner run directly and closes its open attempts", async () => {
+      const { store, runId } = await queuedRun(tempPaths());
       try {
         const owner = { id: "dead", pid: 2147483646, host: os.hostname() };
         store.acquireRun(runId, owner);
@@ -267,8 +374,8 @@ describe("WorkflowStore", () => {
       }
     });
 
-    it("never steals an owner on another host", () => {
-      const { store, runId } = queuedRun(tempPaths());
+    it("never steals an owner on another host", async () => {
+      const { store, runId } = await queuedRun(tempPaths());
       try {
         store.acquireRun(runId, { id: "remote", pid: 1, host: "another-host.invalid" });
         const run = store.getRun(runId)!;
@@ -281,8 +388,8 @@ describe("WorkflowStore", () => {
       }
     });
 
-    it("records an interrupted event only when the update changed a row", () => {
-      const { store, runId } = queuedRun(tempPaths());
+    it("records an interrupted event only when the update changed a row", async () => {
+      const { store, runId } = await queuedRun(tempPaths());
       try {
         const before = store.listEvents(runId).length;
         store.markInterrupted(runId);
@@ -298,8 +405,8 @@ describe("WorkflowStore", () => {
       }
     });
 
-    it("transitions a stale owner to interrupted and claims in one transaction", () => {
-      const { store, runId } = queuedRun(tempPaths());
+    it("transitions a stale owner to interrupted and claims in one transaction", async () => {
+      const { store, runId } = await queuedRun(tempPaths());
       try {
         const dead = { id: "dead", pid: 2147483646, host: os.hostname() };
         expect(store.acquireRun(runId, dead).acquired).toBe(true);
@@ -315,8 +422,8 @@ describe("WorkflowStore", () => {
       }
     });
 
-    it("records a child run ID early with an owner check and reads older attempts without one", () => {
-      const { store, runId } = queuedRun(tempPaths());
+    it("records a child run ID early with an owner check and reads older attempts without one", async () => {
+      const { store, runId } = await queuedRun(tempPaths());
       try {
         const owner = live();
         store.acquireRun(runId, owner);
@@ -337,8 +444,8 @@ describe("WorkflowStore", () => {
       }
     });
 
-    it("rejects executor writes from an owner that no longer holds the run", () => {
-      const { store, runId } = queuedRun(tempPaths());
+    it("rejects executor writes from an owner that no longer holds the run", async () => {
+      const { store, runId } = await queuedRun(tempPaths());
       try {
         const owner = live();
         store.acquireRun(runId, owner);
@@ -363,8 +470,8 @@ describe("WorkflowStore", () => {
       }
     });
 
-    it("commits the terminal status, event and artifacts together", () => {
-      const { store, runId } = queuedRun(tempPaths());
+    it("commits the terminal status, event and artifacts together", async () => {
+      const { store, runId } = await queuedRun(tempPaths());
       try {
         const owner = live();
         store.acquireRun(runId, owner);
@@ -379,8 +486,8 @@ describe("WorkflowStore", () => {
       }
     });
 
-    it("turns a success into a cancellation, publishing no artifact, when cancel was requested first", () => {
-      const { store, runId } = queuedRun(tempPaths());
+    it("turns a success into a cancellation, publishing no artifact, when cancel was requested first", async () => {
+      const { store, runId } = await queuedRun(tempPaths());
       try {
         const owner = live();
         store.acquireRun(runId, owner);
@@ -416,8 +523,8 @@ describe("WorkflowStore", () => {
       sizeBytes: 10,
     });
 
-    function seedOldData(paths: ReturnType<typeof tempPaths>) {
-      const { source, plan } = examplePlan(paths);
+    async function seedOldData(paths: ReturnType<typeof tempPaths>) {
+      const { source, plan } = await examplePlan(paths);
       const store = WorkflowStore.open(paths, { now: () => OLD });
       store.recordPlan(source, plan);
       const approval = store.createApproval(plan.planId);
@@ -436,9 +543,9 @@ describe("WorkflowStore", () => {
       return { approvalId: approval.approvalId, runId, artifact };
     }
 
-    it("reports and applies CPU cache and terminal artifact retention while preserving history", () => {
+    it("reports and applies CPU cache and terminal artifact retention while preserving history", async () => {
       const paths = tempPaths();
-      const seeded = seedOldData(paths);
+      const seeded = await seedOldData(paths);
       const later = WorkflowStore.open(paths, { now: () => LATER });
       try {
         later.putCache("new-cache", []);
@@ -469,9 +576,9 @@ describe("WorkflowStore", () => {
       }
     });
 
-    it("leaves files and deletion states intact on a dry run", () => {
+    it("leaves files and deletion states intact on a dry run", async () => {
       const paths = tempPaths();
-      const seeded = seedOldData(paths);
+      const seeded = await seedOldData(paths);
       const later = WorkflowStore.open(paths, { now: () => LATER });
       try {
         const first = later.planPrune(LATER);
@@ -487,9 +594,9 @@ describe("WorkflowStore", () => {
       }
     });
 
-    it("keeps pending work after an error and finishes it on the next apply", () => {
+    it("keeps pending work after an error and finishes it on the next apply", async () => {
       const paths = tempPaths();
-      const seeded = seedOldData(paths);
+      const seeded = await seedOldData(paths);
       const later = WorkflowStore.open(paths, { now: () => LATER });
       try {
         const planned = later.planPrune(LATER);
@@ -531,9 +638,9 @@ describe("WorkflowStore", () => {
       }
     });
 
-    it("retries a pending deletion after interruption and recovers from an already absent target", () => {
+    it("retries a pending deletion after interruption and recovers from an already absent target", async () => {
       const paths = tempPaths();
-      const seeded = seedOldData(paths);
+      const seeded = await seedOldData(paths);
       const store = WorkflowStore.open(paths, { now: () => LATER });
       try {
         const planned = store.planPrune(LATER);
@@ -557,9 +664,9 @@ describe("WorkflowStore", () => {
       }
     });
 
-    it("supersedes an old cache selection when another connection publishes a new generation", () => {
+    it("supersedes an old cache selection when another connection publishes a new generation", async () => {
       const paths = tempPaths();
-      seedOldData(paths);
+      await seedOldData(paths);
       const pruner = WorkflowStore.open(paths, { now: () => LATER });
       const publisher = WorkflowStore.open(paths, { now: () => LATER });
       try {
@@ -587,9 +694,9 @@ describe("WorkflowStore", () => {
       }
     });
 
-    it("supersedes a pending old generation after an interrupted apply", () => {
+    it("supersedes a pending old generation after an interrupted apply", async () => {
       const paths = tempPaths();
-      seedOldData(paths);
+      await seedOldData(paths);
       const first = WorkflowStore.open(paths, { now: () => LATER });
       const planned = first.planPrune(LATER);
       first.beginPrune(planned, LATER);
@@ -619,7 +726,7 @@ describe("WorkflowStore", () => {
 
     it("coordinates a two-process publication race with pruning deterministically", async () => {
       const paths = tempPaths();
-      seedOldData(paths);
+      await seedOldData(paths);
       const parent = WorkflowStore.open(paths, { now: () => LATER });
       const planned = parent.planPrune(LATER);
       const selected = planned.cacheEntries[0]!;
@@ -710,9 +817,9 @@ console.log(JSON.stringify({ outcome, called, generationId: store.getCache(key)?
       }
     }, 30000);
 
-    it("keeps artifacts of active, failed, and interrupted runs", () => {
+    it("keeps artifacts of active, failed, and interrupted runs", async () => {
       const paths = tempPaths();
-      const { source, plan } = examplePlan(paths);
+      const { source, plan } = await examplePlan(paths);
       const store = WorkflowStore.open(paths, { now: () => OLD });
       try {
         store.recordPlan(source, plan);
@@ -736,5 +843,46 @@ console.log(JSON.stringify({ outcome, called, generationId: store.getCache(key)?
         store.close();
       }
     });
+  });
+
+  it("refuses to persist an inconsistent shape-2 plan even when its plan ID is recomputed", async () => {
+    const paths = tempPaths();
+    installFakeModel(paths, "proteinmpnn");
+    const source = `apiVersion: moldesk.ai/v1alpha2
+kind: Workflow
+metadata:
+  name: native
+  version: "1"
+spec:
+  inputs:
+    backbone:
+      value:
+        kind: file
+        semantic: structure
+        formats: [.pdb]
+  execution:
+    backend: local
+  steps:
+    - id: design
+      uses: moldesk/model/proteinmpnn@1
+      with:
+        input: \${inputs.backbone}
+`;
+    const planned = await planWorkflow(source, { inputs: { backbone: FIXTURE }, paths });
+    expect(planned.valid, JSON.stringify(planned.diagnostics)).toBe(true);
+    const good = planned.plan as WorkflowPlanV2;
+    const broken = JSON.parse(JSON.stringify(good)) as WorkflowPlanV2;
+    broken.steps[0]!.outputs.splice(0, 1);
+    broken.steps[0]!.bindings.push({ input: "ghost", value: broken.steps[0]!.bindings[0]!.value, source: broken.steps[0]!.bindings[0]!.source });
+    const { planId: _id, diagnostics: _d, ...body } = broken;
+    broken.planId = computeWorkflowPlanIdV2(body);
+    const store = WorkflowStore.open(paths);
+    try {
+      expect(() => store.recordPlan(source, broken)).toThrowError(expect.objectContaining({ code: "WORKFLOW_PLAN_INVALID" }));
+      expect(store.getPlan(broken.planId)).toBeUndefined();
+      expect(store.recordPlan(source, good).planId).toBe(good.planId);
+    } finally {
+      store.close();
+    }
   });
 });

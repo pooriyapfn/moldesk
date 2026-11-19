@@ -138,7 +138,7 @@ describe("compatibility with the legacy workflow catalog", () => {
 
   it("leaves the three workflow operations untouched and rejects native model ids", () => {
     expect(WORKFLOW_OPERATION_IDS).toEqual(["moldesk/import-structure@1", "moldesk/structure-analysis@1", "moldesk/boltz@1"]);
-    expect(workflowOperationCatalog()).toHaveLength(3);
+    expect(workflowOperationCatalog()).toHaveLength(10);
     expect(WORKFLOW_OPERATIONS["moldesk/boltz@1"].inputs[0]).toMatchObject({ name: "sequence", type: "protein_sequence" });
     const doc = fs.readFileSync(new URL("../../../../examples/workflows/boltz-analysis.yaml", import.meta.url), "utf8");
     expect(parseWorkflowDocument(doc).valid).toBe(true);

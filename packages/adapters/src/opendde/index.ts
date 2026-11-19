@@ -6,6 +6,7 @@ import { MoldeskError } from "@moldesk/registry";
 import { runCommand, type CompanionInputRef } from "@moldesk/runtime";
 import type {
   CollectedOutput,
+  InputValidationContext,
   InstallContext,
   InstallPlan,
   ModelAdapterDefinition,
@@ -14,6 +15,7 @@ import type {
   RunContext,
   VerificationResult,
 } from "../index.js";
+import { companionOverlay } from "../companion-overlay.js";
 import { collectGlobOutputs } from "../outputs.js";
 import { openddeOperation } from "./operation.js";
 import { describeOpenDdeVisualization } from "./visualization.js";
@@ -280,8 +282,8 @@ function isWithin(root: string, target: string): boolean {
 
 /** Early, lexical checks so an obviously bad reference fails before a run directory
  * exists. `stageCompanionInputs` repeats confinement (incl. symlinks) at copy time. */
-function checkReference(jobDir: string, ref: FileReference): void {
-  const resolved = path.resolve(jobDir, ref.sourcePath);
+function checkReference(jobDir: string, ref: FileReference, mapped?: string): void {
+  const resolved = mapped ?? path.resolve(jobDir, ref.sourcePath);
   const ext = path.extname(resolved).toLowerCase();
   if (!ALLOWED_EXTENSIONS[ref.kind].includes(ext)) {
     throw invalidInput(
@@ -289,7 +291,7 @@ function checkReference(jobDir: string, ref: FileReference): void {
       `Use one of: ${ALLOWED_EXTENSIONS[ref.kind].join(", ")}.`,
     );
   }
-  if (!isWithin(jobDir, resolved)) {
+  if (mapped === undefined && !isWithin(jobDir, resolved)) {
     throw openddeError(
       "UNSAFE_COMPANION_INPUT_PATH",
       `OpenDDE ${ref.entityKey}.${ref.field} reference resolves outside the job file's directory: ${ref.sourcePath}.`,
@@ -503,7 +505,7 @@ export const openddeAdapter: ModelAdapterDefinition = {
   operation: openddeOperation,
   params: PARAMS,
 
-  async validateInput(inputPath: string): Promise<void> {
+  async validateInput(inputPath: string, validation?: InputValidationContext): Promise<void> {
     if (!fs.existsSync(inputPath)) {
       throw invalidInput(`Input file not found: ${inputPath}.`, "Provide a path to an existing .json job file.");
     }
@@ -512,7 +514,11 @@ export const openddeAdapter: ModelAdapterDefinition = {
     }
     const jobs = parseJobs(inputPath);
     const jobDir = path.dirname(path.resolve(inputPath));
-    for (const ref of collectFileReferences(jobs)) checkReference(jobDir, ref);
+    const refs = collectFileReferences(jobs);
+    const overlay = companionOverlay(validation, refs.map((ref) => ref.id), (message) => {
+      throw invalidInput(message, "Validate against exactly the companions the job declares.");
+    });
+    for (const ref of refs) checkReference(jobDir, ref, overlay?.get(ref.id));
   },
 
   async resolveCompanionInputs(inputPath: string): Promise<CompanionInputRef[]> {

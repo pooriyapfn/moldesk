@@ -68,8 +68,8 @@ afterEach(() => {
 
 type TempPaths = ReturnType<typeof tempPaths>;
 
-function submitApproved(paths: TempPaths, source: string, inputs: Record<string, string> = { structure: FIXTURE }) {
-  const planned = planWorkflow(source, { inputs, paths });
+async function submitApproved(paths: TempPaths, source: string, inputs: Record<string, string> = { structure: FIXTURE }) {
+  const planned = await planWorkflow(source, { inputs, paths });
   expect(planned.valid, JSON.stringify(planned.diagnostics)).toBe(true);
   storeWorkflowPlan(source, planned.plan!, { paths });
   const approval = createWorkflowApproval(planned.plan!.planId, { paths });
@@ -83,7 +83,7 @@ async function approvedRun(
   inputs: Record<string, string> = { structure: FIXTURE },
   options: WorkflowExecutionOptions = {},
 ) {
-  const { planned, approval, submitted } = submitApproved(paths, source, inputs);
+  const { planned, approval, submitted } = await submitApproved(paths, source, inputs);
   const summary = await executeWorkflowRun(submitted.runId, { paths, ...options });
   return { planned, approval, submitted, summary };
 }
@@ -186,9 +186,9 @@ function boltzProvider(behavior: (request: ExecuteRequest) => void | Promise<voi
   });
 }
 
-function boltzRun(paths: TempPaths, options: WorkflowExecutionOptions = {}) {
+async function boltzRun(paths: TempPaths, options: WorkflowExecutionOptions = {}) {
   installFakeBoltz(paths);
-  const { submitted } = submitApproved(paths, exampleSource("boltz-analysis.yaml"), { sequence: SEQUENCE });
+  const { submitted } = await submitApproved(paths, exampleSource("boltz-analysis.yaml"), { sequence: SEQUENCE });
   return { submitted, execute: () => executeWorkflowRun(submitted.runId, { paths, ...options }) };
 }
 
@@ -259,7 +259,7 @@ describe("workflow execution", () => {
     const input = path.join(work, "1CRN.pdb");
     fs.copyFileSync(FIXTURE, input);
     const source = fs.readFileSync(path.join(EXAMPLES, "structure-analysis.yaml"), "utf8");
-    const planned = planWorkflow(source, { inputs: { structure: input }, paths });
+    const planned = await planWorkflow(source, { inputs: { structure: input }, paths });
     expect(planned.valid, JSON.stringify(planned.diagnostics)).toBe(true);
     storeWorkflowPlan(source, planned.plan!, { paths });
     const approval = createWorkflowApproval(planned.plan!.planId, { paths });
@@ -293,7 +293,7 @@ describe("workflow execution", () => {
   it("starts a run in the background and returns its run ID immediately", async () => {
     const paths = tempPaths();
     const source = exampleSource();
-    const planned = planWorkflow(source, { inputs: { structure: FIXTURE }, paths });
+    const planned = await planWorkflow(source, { inputs: { structure: FIXTURE }, paths });
     storeWorkflowPlan(source, planned.plan!, { paths });
     const approval = createWorkflowApproval(planned.plan!.planId, { paths });
 
@@ -307,10 +307,10 @@ describe("workflow execution", () => {
   }, 20000);
 
   describe("approval and input integrity", () => {
-    it("refuses an approval for a different plan before staging or consuming it", () => {
+    it("refuses an approval for a different plan before staging or consuming it", async () => {
       const paths = tempPaths();
       const source = exampleSource();
-      const planned = planWorkflow(source, { inputs: { structure: FIXTURE }, paths });
+      const planned = await planWorkflow(source, { inputs: { structure: FIXTURE }, paths });
       storeWorkflowPlan(source, planned.plan!, { paths });
       const approval = createWorkflowApproval(planned.plan!.planId, { paths });
 
@@ -326,7 +326,7 @@ describe("workflow execution", () => {
       }
     });
 
-    it("rejects a Studio submission whose input is outside the current workspace", () => {
+    it("rejects a Studio submission whose input is outside the current workspace", async () => {
       const paths = tempPaths();
       const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "moldesk-workflow-workspace-"));
       temporaries.push(workspace);
@@ -335,7 +335,7 @@ describe("workflow execution", () => {
       const other = fs.mkdtempSync(path.join(os.tmpdir(), "moldesk-workflow-other-"));
       temporaries.push(other);
       const source = exampleSource();
-      const planned = planWorkflow(source, { inputs: { structure: input }, workspaceRoot: workspace, paths });
+      const planned = await planWorkflow(source, { inputs: { structure: input }, workspaceRoot: workspace, paths });
       expect(planned.valid, JSON.stringify(planned.diagnostics)).toBe(true);
       storeWorkflowPlan(source, planned.plan!, { paths });
       const approval = createWorkflowApproval(planned.plan!.planId, { paths });
@@ -347,7 +347,7 @@ describe("workflow execution", () => {
 
     it("rejects a staged input snapshot whose bytes changed after submission", async () => {
       const paths = tempPaths();
-      const { submitted } = submitApproved(paths, exampleSource());
+      const { submitted } = await submitApproved(paths, exampleSource());
       fs.appendFileSync(path.join(submitted.runDir, "inputs/structure.pdb"), "\nREM tampered snapshot\n");
 
       await expect(executeWorkflowRun(submitted.runId, { paths })).rejects.toMatchObject({
@@ -360,7 +360,7 @@ describe("workflow execution", () => {
       const paths = tempPaths();
       installFakeBoltz(paths);
       const source = exampleSource("boltz-analysis.yaml");
-      const planned = planWorkflow(source, { inputs: { sequence: SEQUENCE }, paths });
+      const planned = await planWorkflow(source, { inputs: { sequence: SEQUENCE }, paths });
       expect(planned.valid, JSON.stringify(planned.diagnostics)).toBe(true);
       storeWorkflowPlan(source, planned.plan!, { paths });
       const approval = createWorkflowApproval(planned.plan!.planId, { paths });
@@ -379,7 +379,7 @@ describe("workflow execution", () => {
       const original = path.join(work, "1CRN.pdb");
       fs.copyFileSync(FIXTURE, original);
       const source = exampleSource();
-      const planned = planWorkflow(source, { inputs: { structure: original }, paths });
+      const planned = await planWorkflow(source, { inputs: { structure: original }, paths });
       storeWorkflowPlan(source, planned.plan!, { paths });
       const approval = createWorkflowApproval(planned.plan!.planId, { paths });
       const submitted = submitWorkflowRun(approval.approvalId, { paths });
@@ -398,7 +398,7 @@ describe("workflow execution", () => {
   describe("crash consistency", () => {
     it("publishes no artifact for an attempt that never reached its status transaction, then closes it on resume", async () => {
       const paths = tempPaths();
-      const { submitted } = submitApproved(paths, exampleSource());
+      const { submitted } = await submitApproved(paths, exampleSource());
       const crash = crashAtFinish(1);
       await expect(executeWorkflowRun(submitted.runId, { paths })).rejects.toMatchObject({ code: "WORKFLOW_OWNER_LOST" });
       crash.mockRestore();
@@ -436,7 +436,7 @@ describe("workflow execution", () => {
     it("publishes cache-hit artifacts only with the attempt's status transaction", async () => {
       const paths = tempPaths();
       await approvedRun(paths, exampleSource());
-      const { submitted } = submitApproved(paths, exampleSource());
+      const { submitted } = await submitApproved(paths, exampleSource());
       const crash = crashAtFinish(1);
       await expect(executeWorkflowRun(submitted.runId, { paths })).rejects.toMatchObject({ code: "WORKFLOW_OWNER_LOST" });
       crash.mockRestore();
@@ -448,7 +448,7 @@ describe("workflow execution", () => {
 
   describe("resume verification", () => {
     async function interruptedAfterImport(paths: TempPaths) {
-      const { submitted } = submitApproved(paths, exampleSource());
+      const { submitted } = await submitApproved(paths, exampleSource());
       const crash = crashAtFinish(2);
       await expect(executeWorkflowRun(submitted.runId, { paths })).rejects.toMatchObject({ code: "WORKFLOW_OWNER_LOST" });
       crash.mockRestore();
@@ -509,7 +509,7 @@ describe("workflow execution", () => {
 
     it("verifies an upstream artifact before the next step consumes it", async () => {
       const paths = tempPaths();
-      const { submitted } = submitApproved(paths, exampleSource());
+      const { submitted } = await submitApproved(paths, exampleSource());
       const imported = path.join(submitted.runDir, "steps/import/attempt-1/structure.pdb");
       const tamper = crashAtFinish(99, (call) => {
         if (call === 1) fs.appendFileSync(imported, "REMARK tampered after commit\n");
@@ -529,7 +529,7 @@ describe("workflow execution", () => {
   describe("ownership", () => {
     it("stops without marking another owner's run when ownership is lost mid-run", async () => {
       const paths = tempPaths();
-      const { submitted } = submitApproved(paths, exampleSource());
+      const { submitted } = await submitApproved(paths, exampleSource());
       const original = WorkflowStore.prototype.finishAttempt;
       vi.spyOn(WorkflowStore.prototype, "finishAttempt").mockImplementation(function (this: WorkflowStore, ...args) {
         const other = WorkflowStore.open(paths);
@@ -553,7 +553,7 @@ describe("workflow execution", () => {
 
     it("treats an owner on another host as alive and explains why in the error", async () => {
       const paths = tempPaths();
-      const { submitted } = submitApproved(paths, exampleSource());
+      const { submitted } = await submitApproved(paths, exampleSource());
       const store = WorkflowStore.open(paths);
       try {
         expect(store.acquireRun(submitted.runId, { id: "remote", pid: 4242, host: "another-host.invalid" }).acquired).toBe(true);
@@ -573,7 +573,7 @@ describe("workflow execution", () => {
 
     it("lets only one of two separate processes race a resume to completion", async () => {
       const paths = tempPaths();
-      const { submitted } = submitApproved(paths, exampleSource());
+      const { submitted } = await submitApproved(paths, exampleSource());
       const script = path.join(paths.home, "resume-race.mjs");
       const moduleUrl = pathToFileURL(path.resolve(import.meta.dirname, "execute.ts")).href;
       fs.writeFileSync(
@@ -930,7 +930,7 @@ try {
       const paths = tempPaths();
       let jobText = "";
       let args: string[] = [];
-      const { execute } = boltzRun(paths, {
+      const { execute } = await boltzRun(paths, {
         runtimeProvider: boltzProvider((request) => {
           args = request.args;
           jobText = fs.readFileSync(request.args[1]!, "utf8");
@@ -965,7 +965,7 @@ try {
       const paths = tempPaths();
       let runId = "";
       let earlyChildRunId: string | undefined;
-      const { submitted, execute } = boltzRun(paths, {
+      const { submitted, execute } = await boltzRun(paths, {
         runtimeProvider: boltzProvider((request) => {
           const view = getWorkflowStatus(runId, { paths });
           earlyChildRunId = view.steps.find((step) => step.id === "predict")?.childRunId;
@@ -1007,7 +1007,7 @@ try {
     it.each(malformed)("blocks downstream execution on %s", async (_name, mutate) => {
       const paths = tempPaths();
       modelHook.mutate = (result) => mutate(result, path.join(paths.home, "outside.cif"));
-      const { execute } = boltzRun(paths, { runtimeProvider: boltzProvider() });
+      const { execute } = await boltzRun(paths, { runtimeProvider: boltzProvider() });
       const summary = await execute();
 
       expect(summary.status).toBe("failed");
@@ -1026,7 +1026,7 @@ try {
         message: "Boltz preflight rejected the job.",
         remediation: "Fix the environment.",
       });
-      const { execute } = boltzRun(paths, { runtimeProvider: boltzProvider() });
+      const { execute } = await boltzRun(paths, { runtimeProvider: boltzProvider() });
       const summary = await execute();
 
       expect(summary.status).toBe("failed");
@@ -1037,7 +1037,7 @@ try {
 
     it("records a failed returned RunModelResult with its child run and skips dependents", async () => {
       const paths = tempPaths();
-      const { execute } = boltzRun(paths, {
+      const { execute } = await boltzRun(paths, {
         runtimeProvider: fakeProvider((request) => ({
           exitCode: 1,
           stdoutPath: path.join(request.cwd, "stdout.log"),
@@ -1093,7 +1093,7 @@ spec:
       outputs:
         report: json
 `;
-      const { submitted } = submitApproved(paths, source, { structure: FIXTURE, sequence: SEQUENCE });
+      const { submitted } = await submitApproved(paths, source, { structure: FIXTURE, sequence: SEQUENCE });
       modelHook.throwError = new MoldeskError({
         code: "MODEL_PREFLIGHT_REJECTED",
         message: "Boltz preflight rejected the job.",
@@ -1159,7 +1159,7 @@ spec:
       outputs:
         report: json
 `;
-      const { submitted } = submitApproved(paths, source, { structure: FIXTURE, sequence: SEQUENCE });
+      const { submitted } = await submitApproved(paths, source, { structure: FIXTURE, sequence: SEQUENCE });
       fs.rmSync(path.join(installDir, "installation.json"));
       let calls = 0;
       const provider = boltzProvider((request) => {
@@ -1200,7 +1200,7 @@ spec:
     it("publishes nothing and starts no later step when cancelled during a model step", async () => {
       const paths = tempPaths();
       let runId = "";
-      const { submitted, execute } = boltzRun(paths, {
+      const { submitted, execute } = await boltzRun(paths, {
         runtimeProvider: boltzProvider(async (request) => {
           writeBoltzOutputs(request);
           cancelWorkflowRun(runId, { paths });
@@ -1229,7 +1229,7 @@ spec:
       const provider = boltzProvider(() => {
         calls += 1;
       });
-      const { submitted } = boltzRun(paths, { runtimeProvider: provider });
+      const { submitted } = await boltzRun(paths, { runtimeProvider: provider });
       const store = WorkflowStore.open(paths);
       try {
         const owner = { id: "dead-owner", pid: 2147483646, host: os.hostname() };
@@ -1252,7 +1252,7 @@ describe("workflow execution through the generic model runner", () => {
     const preset = adapterCatalog["boltz"]!.operationRuntime!.presets![0]!;
     const prepare = vi.spyOn(preset, "prepareInput");
     const groups = vi.spyOn(adapterCatalog["boltz"]!.operationRuntime!, "describeOutputGroups");
-    const { execute } = boltzRun(paths, { runtimeProvider: boltzProvider() });
+    const { execute } = await boltzRun(paths, { runtimeProvider: boltzProvider() });
     const summary = await execute();
 
     expect(summary.status).toBe("succeeded");
@@ -1278,7 +1278,7 @@ describe("workflow execution through the generic model runner", () => {
       const sidecar = result.record.outputs.find((output) => output["id"] === "confidence")!;
       fs.writeFileSync(sidecar["path"] as string, "corrupted");
     };
-    const { execute } = boltzRun(paths, { runtimeProvider: boltzProvider() });
+    const { execute } = await boltzRun(paths, { runtimeProvider: boltzProvider() });
     const summary = await execute();
     const predict = summary.steps.find((step) => step.id === "predict")!;
     expect(summary.status).toBe("failed");
@@ -1293,7 +1293,7 @@ describe("workflow execution through the generic model runner", () => {
     const validate = vi.spyOn(adapterCatalog["boltz"]!, "validateInput").mockImplementation(async (inputPath) => {
       fs.appendFileSync(inputPath, "# tampered\n");
     });
-    const { execute } = boltzRun(paths, { runtimeProvider: boltzProvider() });
+    const { execute } = await boltzRun(paths, { runtimeProvider: boltzProvider() });
     const failed = await execute();
     validate.mockRestore();
     const predict = failed.steps.find((step) => step.id === "predict")!;
@@ -1304,7 +1304,7 @@ describe("workflow execution through the generic model runner", () => {
 
     const second = tempPaths();
     modelHook.throwError = new MoldeskError({ code: "MODEL_NOT_INSTALLED", message: "gone", remediation: "install" });
-    const rejected = await boltzRun(second, { runtimeProvider: boltzProvider() }).execute();
+    const rejected = await (await boltzRun(second, { runtimeProvider: boltzProvider() })).execute();
     const rejectedStep = rejected.steps.find((step) => step.id === "predict")!;
     expect(rejectedStep.status).toBe("failed");
     expect(rejectedStep.childRunId).toBeUndefined();
@@ -1316,7 +1316,7 @@ describe("workflow execution through the generic model runner", () => {
     vi.spyOn(WorkflowStore.prototype, "recordChildRun").mockImplementation(() => {
       throw new MoldeskError({ code: "WORKFLOW_OWNER_LOST", message: "lost", remediation: "none" });
     });
-    const { submitted, execute } = boltzRun(paths, {
+    const { submitted, execute } = await boltzRun(paths, {
       runtimeProvider: boltzProvider(() => {
         launched = true;
       }),
@@ -1333,7 +1333,7 @@ describe("workflow execution through the generic model runner", () => {
       calls += 1;
       writeBoltzOutputs(request);
     });
-    const { submitted, execute } = boltzRun(paths, { runtimeProvider: provider });
+    const { submitted, execute } = await boltzRun(paths, { runtimeProvider: provider });
     const first = await execute();
     expect(first.status).toBe("succeeded");
     expect(calls).toBe(1);
@@ -1375,7 +1375,7 @@ describe("workflow execution through the generic model runner", () => {
     });
     installFakeBoltz(paths);
     const run = async () => {
-      const { submitted } = submitApproved(paths, exampleSource("boltz-analysis.yaml"), { sequence: SEQUENCE });
+      const { submitted } = await submitApproved(paths, exampleSource("boltz-analysis.yaml"), { sequence: SEQUENCE });
       return executeWorkflowRun(submitted.runId, { paths, runtimeProvider: provider });
     };
     const first = await run();
@@ -1386,13 +1386,13 @@ describe("workflow execution through the generic model runner", () => {
     expect(second.steps.find((step) => step.id === "analyze")?.status).toBe("cached");
   }, 40000);
 
-  it("rejects a valid workflow when only its operation is changed to a native model ID", () => {
+  it("rejects a valid workflow when only its operation is changed to a native model ID", async () => {
     const paths = tempPaths();
     const source = exampleSource("boltz-analysis.yaml");
-    expect(planWorkflow(source, { inputs: { sequence: SEQUENCE }, paths }).diagnostics.filter((d) => d.code !== "WORKFLOW_MODEL_NOT_INSTALLED")).toEqual([]);
+    expect((await planWorkflow(source, { inputs: { sequence: SEQUENCE }, paths })).diagnostics.filter((d) => d.code !== "WORKFLOW_MODEL_NOT_INSTALLED")).toEqual([]);
     const native = source.replace("moldesk/boltz@1", "moldesk/model/boltz@1");
     expect(native).not.toBe(source);
-    const result = planWorkflow(native, { inputs: { sequence: SEQUENCE }, paths });
+    const result = await planWorkflow(native, { inputs: { sequence: SEQUENCE }, paths });
     expect(result.valid).toBe(false);
     expect(result.diagnostics.length).toBeGreaterThan(0);
   });
