@@ -51,6 +51,15 @@ Builds an offline, interactive 3D report (Mol*) for any `.pdb` or `.cif`/`.mmcif
 - `--color-by plddt` colors by the four AlphaFold confidence classes and needs a known pLDDT source (`PLDDT_UNAVAILABLE` otherwise). `--bfactor-is-plddt` states that the B-factor column is pLDDT; only use it when that is true.
 - `--scene scene.json` is the same as JSON: `{ "structure"?, "colorBy"?, "components": [{ "selector", "color"?, "label"?, "representation"? }] }`. It cannot be combined with the flags above.
 
+## `moldesk export png <structure> --output <file> [--json]`
+
+Renders a local PDB or mmCIF structure to a new PNG using offline Mol* in an installed Chrome or Chromium. Set `MOLDESK_CHROMIUM_PATH` to the absolute browser executable path if automatic discovery fails. The command never downloads a browser or overwrites an existing file.
+
+- `--width <pixels>` and `--height <pixels>` set the image dimensions. They default to 1600 and 1200 and each accept integers from 128 to 4096.
+- `--representation cartoon|sticks|surface`, `--color-by chain|plddt`, and `--background white|black|transparent` control appearance.
+- `--scene <file>` adds highlights from scene JSON without selecting another structure. Use `--no-ligands` to hide ligands and ions, `--water` to show water, and `--bfactor-is-plddt` only when the B-factor column contains pLDDT.
+- `--json` reports the output path, dimensions, source and output hashes, rendering settings, and browser and renderer versions.
+
 ## `moldesk fetch <source:id> [--format mmcif|pdb] [--output <dir>] [--refresh] [--json]`
 
 Downloads `pdb:<4-character id>` (RCSB), `afdb:<UniProt accession>` (AlphaFold DB model) or `uniprot:<accession>` (FASTA) into `~/.moldesk/cache/fetch/<source>/<ID>/` with a `provenance.json` sidecar (URL, time, SHA-256, source version, license). Ask first (it uses the network). There is no search. `--format` applies to `pdb:` and `afdb:`. `--output` copies the file and its provenance into a directory and never overwrites. A verified cache hit makes no request; `--refresh` downloads again.
@@ -84,6 +93,20 @@ One document for a model: `parameters[]` (exactly the names `moldesk run <model>
 ## `moldesk schema [kind]`
 
 Always prints JSON: the JSON Schema (draft-07) for `moldesk.analysis`, `moldesk.inspect`, `moldesk.compare`, `moldesk.fetch` or `moldesk.model`; without a kind it lists them.
+
+## `moldesk tools list [--json]`
+
+Lists registered tool operations by versioned ID. JSON includes their dependencies, effects, and cache mode. Discovery uses no network and starts no process.
+
+## `moldesk tools describe <operation-id> [--json]`
+
+Shows a tool's input and output contract, parameters and defaults, dependencies, and effects. JSON also includes the report data schema when the tool declares one. Use this before running an unfamiliar tool.
+
+## `moldesk tools run <operation-id> [--input <name=value>] [--param <name=value>] [--output <dir>] [--json]`
+
+Runs one registered tool. Repeat `--input` for each input, using a local path for a file or JSON text for an inline value. Repeat `--param` for each parameter. `--output` must be a new directory. Omit it to allocate a managed run directory. `--json` prints a `moldesk.tool-run` result with verified output paths and checksums, parameters, and run provenance. Use `moldesk schema moldesk.tool-run` for the result schema.
+
+Ask before running a tool that declares a public-read effect. A missing dependency is reported with setup instructions.
 
 ## `moldesk workflow` commands
 
