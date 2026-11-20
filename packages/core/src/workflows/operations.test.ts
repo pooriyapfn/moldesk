@@ -11,11 +11,12 @@ import {
 } from "./operations.js";
 
 describe("workflow operation catalog", () => {
-  it("lists three legacy entries first, then seven native entries sorted", () => {
+  it("lists three legacy entries first, then the registered tools and seven native models, sorted", () => {
     const ids = workflowOperationCatalog().map((entry) => entry.uses);
     expect(ids.slice(0, 3)).toEqual([...WORKFLOW_OPERATION_IDS]);
     const native = ids.slice(3);
-    expect(native).toHaveLength(7);
+    expect(native.filter((id) => id.startsWith("moldesk/model/"))).toHaveLength(7);
+    expect(native.filter((id) => !id.startsWith("moldesk/model/"))).toHaveLength(19);
     expect(native).toEqual([...native].sort());
     expect(new Set(ids).size).toBe(ids.length);
     expect(ids).not.toContain("moldesk/model/boltz@2");

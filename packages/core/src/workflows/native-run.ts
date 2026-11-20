@@ -12,7 +12,7 @@ import { MoldeskError } from "../errors.js";
 import { copyOperationArtifact, readOperationArtifact } from "../operations/artifacts.js";
 import { digest, sha256File } from "../hash.js";
 import { canonicalSha256 } from "./canonical.js";
-import type { WorkflowPlanStepV2, WorkflowPlanV2 } from "./compiler.js";
+import type { WorkflowNativePlan, WorkflowPlanStepV3 } from "./compiler.js";
 import { currentWorkflowImplementationIdentity } from "./implementation-identity.js";
 import {
   atomicWrite,
@@ -40,6 +40,9 @@ import {
   type WorkflowStore,
 } from "./store.js";
 import { getToolHandler, type ToolHandlerInput } from "./tool-handlers.js";
+import { runToolOperation, type RunToolOperationResult, type ToolOperationInput } from "../operations/run-tool.js";
+import type { ToolRegistry } from "../operations/tool-registry.js";
+import { defaultWorkflowOperationCatalog, type WorkflowOperationCatalog } from "./operations.js";
 import type { WorkflowExecutionOptions } from "./execute.js";
 
 // ---------------------------------------------------------------------------------------------
@@ -71,7 +74,7 @@ function valueFileName(semantic: string): string {
   return semantic === "protein_sequence" ? "value.txt" : "value.json";
 }
 
-function primaryRelativePath(stepId: string, port: string, input: WorkflowPlanV2["inputs"][string]): string {
+function primaryRelativePath(stepId: string, port: string, input: WorkflowNativePlan["inputs"][string]): string {
   const name = input.descriptor.kind === "file" ? input.fileName! : valueFileName(input.descriptor.semantic);
   return path.join("inputs", stepId, port, name);
 }
@@ -80,9 +83,9 @@ function companionRelativePath(stepId: string, port: string, id: string, fileNam
   return path.join("inputs", stepId, port, "companions", id, fileName);
 }
 
-function externalBindings(plan: WorkflowPlanV2): Array<{ step: WorkflowPlanStepV2; port: string; inputName: string }> {
-  const out: Array<{ step: WorkflowPlanStepV2; port: string; inputName: string }> = [];
-  for (const step of plan.steps) {
+function externalBindings(plan: WorkflowNativePlan): Array<{ step: WorkflowPlanStepV3; port: string; inputName: string }> {
+  const out: Array<{ step: WorkflowPlanStepV3; port: string; inputName: string }> = [];
+  for (const step of plan.steps as WorkflowPlanStepV3[]) {
     for (const binding of step.bindings) {
       if (binding.source.kind === "input") out.push({ step, port: binding.input, inputName: binding.source.name });
     }
@@ -129,7 +132,7 @@ function stageSource(
  */
 export function stageNativeRunDirectory(
   runDir: string,
-  planRecord: { source: string; plan: WorkflowPlanV2 },
+  planRecord: { source: string; plan: WorkflowNativePlan },
   workspaceRoot?: string,
 ): void {
   const { plan } = planRecord;
@@ -164,7 +167,7 @@ export function stageNativeRunDirectory(
 }
 
 /** Verifies and loads the staged packages from the stored plan; original paths are never reopened. */
-export async function loadNativeStaged(runDir: string, plan: WorkflowPlanV2): Promise<Map<string, StagedPackage>> {
+export async function loadNativeStaged(runDir: string, plan: WorkflowNativePlan): Promise<Map<string, StagedPackage>> {
   const staged = new Map<string, StagedPackage>();
   const damaged = (what: string, details: Record<string, unknown>): MoldeskError =>
     workflowError("WORKFLOW_INPUT_CHANGED", `${what} snapshot is missing or damaged.`, "Start a new run from a fresh approval; staged inputs are never trusted if their hash changes.", details);
@@ -249,7 +252,7 @@ async function verifyCollections(runDir: string, collections: Collections): Prom
   }
 }
 
-function checkOutputsAgainstPlan(step: WorkflowPlanStepV2, collections: Collections): void {
+function checkOutputsAgainstPlan(step: WorkflowPlanStepV3, collections: Collections): void {
   const declared = step.outputs.map((output) => output.name).sort().join(",");
   if (Object.keys(collections).sort().join(",") !== declared) {
     throw workflowError("WORKFLOW_RUN_STATE_DAMAGED", `Step "${step.id}" outputs do not match its planned collections.`, "Start a new run from a fresh approval.");
@@ -286,10 +289,22 @@ function cachePayload(collections: Collections, groups: WorkflowNativeAttemptOut
 }
 
 /** New namespace: old cache rows (`schemaVersion: 1` keys) can never collide with these. */
-function nativeCacheKey(plan: WorkflowPlanV2, step: WorkflowPlanStepV2, bound: Record<string, NativeBoundFile>, packages: Map<string, StagedPackage>): string {
+function nativeCacheKey(plan: WorkflowNativePlan, step: WorkflowPlanStepV3, bound: Record<string, NativeBoundFile>, packages: Map<string, StagedPackage>): string {
+  const tool = step.tool;
   return digest({
-    namespace: "moldesk.workflow.cache",
-    schemaVersion: 3,
+    namespace: tool ? "moldesk.workflow.cache.tool" : "moldesk.workflow.cache",
+    schemaVersion: tool ? 4 : 3,
+    ...(tool
+      ? {
+          tool: {
+            definitionSha256: tool.definitionSha256,
+            implementationVersion: tool.identity.implementationVersion,
+            dependencies: tool.identity.dependencies.map((dep) => dep.fingerprint),
+            effectiveParameters: tool.effectiveParameters,
+            effects: tool.identity.effects,
+          },
+        }
+      : {}),
     operation: step.uses,
     operationVersion: step.operationVersion,
     contractFingerprint: step.operationContractFingerprint,
@@ -317,7 +332,7 @@ export interface NativeRunContext {
   paths: MoldeskPaths;
   runId: string;
   runDir: string;
-  plan: WorkflowPlanV2;
+  plan: WorkflowNativePlan;
   cacheEnabled: boolean;
   owner: RunOwner;
   signal: AbortSignal;
@@ -334,7 +349,7 @@ function toolInputs(runDir: string, bound: Record<string, NativeBoundFile>): Rec
 }
 
 function resolveNativeBindings(
-  step: WorkflowPlanStepV2,
+  step: WorkflowPlanStepV3,
   packages: Map<string, StagedPackage>,
   produced: Map<string, Collections>,
 ): Record<string, NativeBoundFile> {
@@ -416,13 +431,14 @@ async function copyManaged(
 
 async function executeToolStep(
   ctx: NativeRunContext,
-  step: WorkflowPlanStepV2,
+  step: WorkflowPlanStepV3,
   attemptDir: string,
   bound: Record<string, NativeBoundFile>,
 ): Promise<WorkflowNativeAttemptOutputs> {
   if (step.contract.kind !== "tool") throw workflowError("WORKFLOW_OPERATION_UNKNOWN", `Step "${step.id}" is not a tool operation.`, "Use a supported workflow operation.");
+  if (step.tool) return executeRegisteredToolStep(ctx, step, attemptDir, bound);
   const handler = getToolHandler(step.contract.execution.handler);
-  const produced = await handler.run({ stepId: step.id, inputs: toolInputs(ctx.runDir, bound), attemptDir, signal: ctx.signal });
+  const produced = await handler.run({ stepId: step.id, inputs: toolInputs(ctx.runDir, bound), attemptDir, signal: ctx.signal, runRoot: ctx.runDir });
   if (Object.keys(produced).sort().join(",") !== step.outputs.map((o) => o.name).sort().join(",")) {
     throw workflowError("WORKFLOW_MODEL_OUTPUT_INVALID", `Handler for "${step.id}" did not produce exactly its declared outputs.`, "Repair the tool handler.");
   }
@@ -447,9 +463,163 @@ async function executeToolStep(
   return { schemaVersion: 2, outputs: collections, groups: [] };
 }
 
+function toolRegistryOf(ctx: NativeRunContext): ToolRegistry {
+  const registry = (ctx.options.catalog ?? defaultWorkflowOperationCatalog()).tools;
+  if (!registry) {
+    throw workflowError("WORKFLOW_TOOL_HANDLER_UNSUPPORTED", "The operation catalog has no executable tool registry.", "Use a catalog built with executable tools.");
+  }
+  return registry;
+}
+
+function boundToolInputs(ctx: NativeRunContext, step: WorkflowPlanStepV3, bound: Record<string, NativeBoundFile>): Record<string, ToolOperationInput> {
+  const inputs: Record<string, ToolOperationInput> = {};
+  for (const [port, file] of Object.entries(bound)) {
+    const descriptor = step.ports.inputs.find((candidate) => candidate.name === port)!.value;
+    if (descriptor.kind === "value") {
+      inputs[port] = { value: descriptor.semantic === "json" ? (JSON.parse(file.value!) as never) : (file.value as never) };
+    } else {
+      inputs[port] = { path: path.resolve(ctx.runDir, file.relativePath), root: ctx.runDir, sha256: file.sha256, sizeBytes: file.sizeBytes };
+    }
+  }
+  return inputs;
+}
+
+/** Translate runner errors to workflow errors, keeping tool codes and details. */
+function translateToolError(error: unknown): never {
+  if (error instanceof MoldeskError && error.code === "TOOL_CANCELLED") {
+    throw workflowError("WORKFLOW_RUN_CANCELLED", "The workflow run was cancelled before outputs were published.", "Resume the run when ready.");
+  }
+  throw error;
+}
+
+/** Copies every verified tool artifact into the published `outputs/<collection>/<index><ext>` layout. */
+async function publishToolResult(
+  ctx: NativeRunContext,
+  step: WorkflowPlanStepV3,
+  attemptDir: string,
+  result: RunToolOperationResult,
+  fromCache: boolean,
+): Promise<WorkflowNativeAttemptOutputs> {
+  const collections: Collections = {};
+  const position = new Map<string, { collection: string; index: number }>();
+  for (const declared of step.outputs) {
+    const directory = path.join(attemptDir, "outputs", declared.name);
+    ensureManagedDirectory(ctx.runDir, directory);
+    const items: WorkflowNativeCollection["items"] = [];
+    for (const [index, artifact] of (result.outputs[declared.name] ?? []).entries()) {
+      const destination = path.join(directory, `${index}${artifact.format}`);
+      const copied = await copyManaged(ctx, artifact, destination, ctx.runDir);
+      items.push({ relativePath: path.relative(ctx.runDir, destination), sha256: copied.sha256, sizeBytes: copied.sizeBytes, extension: artifact.format });
+      position.set(`${declared.name}\0${artifact.relativePath}`, { collection: declared.name, index });
+    }
+    collections[declared.name] = { value: structuredClone(declared.value), items };
+  }
+  const groups = result.groups.map((group) => ({
+    id: group.id,
+    key: { ...group.key },
+    members: group.members.map((member) => {
+      const at = position.get(`${member.artifact.id}\0${member.artifact.relativePath}`)!;
+      return { role: member.role, collection: at.collection, index: at.index };
+    }),
+  }));
+  return {
+    schemaVersion: 2,
+    outputs: collections,
+    groups,
+    tool: {
+      schemaVersion: 1,
+      operationId: result.operationId,
+      identity: JSON.parse(JSON.stringify(result.identity)),
+      suppliedParameters: { ...result.suppliedParameters },
+      effectiveParameters: { ...result.effectiveParameters },
+      inputs: JSON.parse(JSON.stringify(result.inputs)),
+      logs: { ...result.logs },
+      status: "succeeded",
+      startedAt: result.provenance.startedAt,
+      finishedAt: result.provenance.finishedAt,
+      durationMs: result.provenance.durationMs,
+      ...(fromCache ? { fromCache: true as const } : {}),
+    },
+  };
+}
+
+/**
+ * Re-resolves every dependency a shape-3 tool step recorded at planning time and requires the exact
+ * identity. Used before an approval is consumed, before completed outputs are reused on resume and
+ * before each step starts.
+ */
+export async function verifyToolStepDependencies(
+  registry: ToolRegistry,
+  step: WorkflowPlanStepV3,
+  context: { paths: MoldeskPaths; signal?: AbortSignal },
+): Promise<void> {
+  if (!step.tool) return;
+  for (const dependency of step.tool.identity.dependencies) {
+    const resolver = registry.dependencyResolver(dependency.id);
+    if (!resolver) {
+      throw new MoldeskError({
+        code: "TOOL_DEPENDENCY_MISSING",
+        message: `No resolver is registered for dependency "${dependency.id}".`,
+        remediation: "Plan and approve the workflow again.",
+        details: { dependency: dependency.id },
+      });
+    }
+    await resolver.verify(dependency, { paths: context.paths, ...(context.signal ? { signal: context.signal } : {}) });
+  }
+}
+
+/** Verifies the recorded dependencies of every shape-3 tool step in a plan (pre-submission check). */
+export async function verifyPlanToolDependencies(
+  plan: WorkflowNativePlan,
+  options: { paths: MoldeskPaths; catalog?: WorkflowOperationCatalog; signal?: AbortSignal },
+): Promise<void> {
+  const steps = (plan.steps as WorkflowPlanStepV3[]).filter((step) => step.tool);
+  if (steps.length === 0) return;
+  const registry = (options.catalog ?? defaultWorkflowOperationCatalog()).tools;
+  if (!registry) {
+    throw workflowError("WORKFLOW_TOOL_HANDLER_UNSUPPORTED", "The operation catalog has no executable tool registry.", "Use a catalog built with executable tools.");
+  }
+  for (const step of steps) await verifyToolStepDependencies(registry, step, options);
+}
+
+async function verifyStepToolDependencies(ctx: NativeRunContext, step: WorkflowPlanStepV3): Promise<void> {
+  await verifyToolStepDependencies(toolRegistryOf(ctx), step, { paths: ctx.paths, signal: ctx.signal });
+}
+
+async function executeRegisteredToolStep(
+  ctx: NativeRunContext,
+  step: WorkflowPlanStepV3,
+  attemptDir: string,
+  bound: Record<string, NativeBoundFile>,
+  cacheHit?: { outputs: Record<string, { path: string }[]> },
+): Promise<WorkflowNativeAttemptOutputs> {
+  const tool = step.tool!;
+  let result: RunToolOperationResult;
+  try {
+    result = await runToolOperation(
+      step.uses,
+      boundToolInputs(ctx, step, bound),
+      {
+        workspace: { root: ctx.runDir, directory: attemptDir },
+        paths: ctx.paths,
+        params: step.parameters.supplied,
+        expectedIdentity: tool.identity,
+        signal: ctx.signal,
+        timeoutMs: tool.timeoutMs,
+        ...(ctx.options.onLog ? { logger: ctx.options.onLog } : {}),
+        ...(cacheHit ? { cacheHit } : {}),
+      },
+      { registry: toolRegistryOf(ctx) },
+    );
+  } catch (error) {
+    return translateToolError(error);
+  }
+  return publishToolResult(ctx, step, attemptDir, result, cacheHit !== undefined);
+}
+
 function executeModelStep(
   ctx: NativeRunContext,
-  step: WorkflowPlanStepV2,
+  step: WorkflowPlanStepV3,
   attemptDir: string,
   bound: Record<string, NativeBoundFile>,
   packages: Map<string, StagedPackage>,
@@ -486,7 +656,7 @@ function executeModelStep(
 
 async function tryCacheHit(
   ctx: NativeRunContext,
-  step: WorkflowPlanStepV2,
+  step: WorkflowPlanStepV3,
   cacheKey: string,
   attemptDir: string,
   bound: Record<string, NativeBoundFile>,
@@ -495,7 +665,9 @@ async function tryCacheHit(
   const payload = cached?.payload;
   if (!cached || !payload || payload.schemaVersion !== 2 || step.contract.kind !== "tool") return undefined;
   try {
-    const handler = getToolHandler(step.contract.execution.handler);
+    const toolDefinition = step.tool ? toolRegistryOf(ctx).get(step.uses) : undefined;
+    if (step.tool && !toolDefinition) return undefined;
+    const handler = step.tool ? undefined : getToolHandler(step.contract.execution.handler);
     // The payload and the file inventory must agree before anything is reused.
     const expected = cachePayload(
       Object.fromEntries(Object.entries(payload.collections).map(([name, c]) => [name, { value: c.value, items: c.items.map((i) => ({ relativePath: i.relativeName, sha256: i.sha256, sizeBytes: i.sizeBytes, extension: i.extension })) }])),
@@ -505,6 +677,16 @@ async function tryCacheHit(
     const names = Object.keys(payload.collections).sort().join(",");
     if (names !== step.outputs.map((o) => o.name).sort().join(",")) return undefined;
     const cacheDir = cacheDirectory(ctx.paths, cacheKey);
+    if (toolDefinition?.materializeCacheHit) {
+      // The integration re-materializes through the generic runner path (verified like a fresh run).
+      const cachedOutputs: Record<string, { path: string }[]> = {};
+      for (const [name, entry] of Object.entries(payload.collections)) {
+        cachedOutputs[name] = [];
+        for (const item of entry.items) cachedOutputs[name]!.push({ path: await verifyManagedFile(cacheDir, item.relativeName, item) });
+      }
+      ensureManagedDirectory(ctx.runDir, attemptDir);
+      return await executeRegisteredToolStep(ctx, step, attemptDir, bound, { outputs: cachedOutputs });
+    }
     const collections: Collections = {};
     for (const declared of step.outputs) {
       const entry = payload.collections[declared.name]!;
@@ -515,9 +697,9 @@ async function tryCacheHit(
         const source = await verifyManagedFile(cacheDir, item.relativeName, item);
         let identity: { path: string; sha256: string; sizeBytes: number } = { path: source, sha256: item.sha256, sizeBytes: item.sizeBytes };
         let sourceRoot = cacheDir;
-        if (handler.rematerializeCacheHit) {
+        if (handler?.rematerializeCacheHit) {
           ensureManagedDirectory(ctx.runDir, attemptDir);
-          const materialized = handler.rematerializeCacheHit({ stepId: step.id, output: declared.name, cachedPath: source, inputs: toolInputs(ctx.runDir, bound), attemptDir, extension: item.extension });
+          const materialized = await handler.rematerializeCacheHit({ stepId: step.id, output: declared.name, cachedPath: source, inputs: toolInputs(ctx.runDir, bound), attemptDir, extension: item.extension, runRoot: ctx.runDir, signal: ctx.signal });
           identity = await readManaged(ctx, materialized);
           sourceRoot = ctx.runDir;
         }
@@ -531,11 +713,51 @@ async function tryCacheHit(
     }
     return { schemaVersion: 2, outputs: collections, groups: structuredClone(payload.groups) };
   } catch (error) {
-    // A cancellation is never a cache miss: it must not lead to recomputation.
-    if (ctx.signal.aborted || (error instanceof MoldeskError && error.code === "WORKFLOW_RUN_CANCELLED")) {
+    // Owner loss and cancellation are never a cache miss: they must not lead to recomputation.
+    if (error instanceof MoldeskError && error.code === "WORKFLOW_OWNER_LOST") throw error;
+    if (
+      ctx.signal.aborted ||
+      ctx.store.isCancelRequested(ctx.runId) ||
+      (error instanceof MoldeskError && (error.code === "WORKFLOW_RUN_CANCELLED" || error.code === "OPERATION_CANCELLED"))
+    ) {
       throw workflowError("WORKFLOW_RUN_CANCELLED", "The workflow run was cancelled before outputs were published.", "Resume the run when ready.");
     }
-    return undefined; // missing or corrupt cache: recompute
+    // Missing or corrupt cache: recompute. Whatever a failed materialization wrote into the
+    // unpublished attempt directory is removed first so it cannot collide with fresh execution.
+    discardUnpublishedAttemptFiles(ctx, attemptDir);
+    return undefined;
+  }
+}
+
+/** True when the tree holds only regular files and directories (no symlink or special entry). */
+function isPlainTree(directory: string): boolean {
+  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+    const full = path.join(directory, entry.name);
+    if (entry.isSymbolicLink()) return false;
+    if (entry.isDirectory()) {
+      if (!isPlainTree(full)) return false;
+    } else if (!entry.isFile()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Removes the contents (never the validated directory itself) of an attempt that published nothing,
+ * so a failed cache materialization cannot poison fresh execution. A tree holding any symlink or
+ * special entry is left exactly as found: fresh execution then refuses it with the usual confinement
+ * failure instead of the cleanup touching anything it should not.
+ */
+function discardUnpublishedAttemptFiles(ctx: NativeRunContext, attemptDir: string): void {
+  try {
+    ensureManagedDirectory(ctx.runDir, attemptDir);
+    if (!isPlainTree(attemptDir)) return;
+    for (const entry of fs.readdirSync(attemptDir)) {
+      fs.rmSync(path.join(attemptDir, entry), { recursive: true, force: true });
+    }
+  } catch {
+    // Best effort: fresh execution re-validates the directory and reports a structured failure.
   }
 }
 
@@ -575,9 +797,9 @@ function publishNativeCache(ctx: NativeRunContext, cacheKey: string, result: Wor
 export async function runNativePlan(ctx: NativeRunContext): Promise<NativeRunOutcome> {
   const { store, runId, runDir, plan, owner, signal } = ctx;
   // Contract, preset and implementation drift is refused before any reuse or new work.
-  verifyWorkflowPlanBindings(plan);
-  for (const step of plan.steps) {
-    if (step.contract.kind === "tool") getToolHandler(step.contract.execution.handler);
+  verifyWorkflowPlanBindings(plan, ctx.options.catalog);
+  for (const step of plan.steps as WorkflowPlanStepV3[]) {
+    if (step.contract.kind === "tool" && !step.tool) getToolHandler(step.contract.execution.handler);
   }
   const packages = await loadNativeStaged(runDir, plan);
   const produced = new Map<string, Collections>();
@@ -585,7 +807,7 @@ export async function runNativePlan(ctx: NativeRunContext): Promise<NativeRunOut
   let failure: WorkflowErrorInfo | undefined;
   let cancelled = false;
 
-  for (const step of plan.steps) {
+  for (const step of plan.steps as WorkflowPlanStepV3[]) {
     if (cancelled || signal.aborted || store.isCancelRequested(runId)) {
       cancelled = true;
       store.skipStep(runId, step.id, "The run was cancelled.", owner.id);
@@ -600,6 +822,8 @@ export async function runNativePlan(ctx: NativeRunContext): Promise<NativeRunOut
 
     const previous = store.latestAttempt(runId, step.id);
     if (previous && (previous.status === "succeeded" || previous.status === "cached") && previous.outputs) {
+      // Completed outputs of a shape-3 tool step are reused only while its recorded dependencies still match.
+      if (step.tool) await verifyStepToolDependencies(ctx, step);
       try {
         if (!isNativeAttemptOutputs(previous.outputs)) throw new Error("the stored outputs are not a native collection payload");
         checkOutputsAgainstPlan(step, previous.outputs.outputs);
@@ -677,6 +901,24 @@ export async function runNativePlan(ctx: NativeRunContext): Promise<NativeRunOut
       store.finishAttempt(attempt.attemptId, "cancelled", { error: { code: "WORKFLOW_RUN_CANCELLED", message }, ownerId: owner.id });
       cancelled = true;
     };
+
+    // Dependency identities are re-verified before a cached result is reused or new work starts.
+    if (step.tool) {
+      try {
+        await verifyStepToolDependencies(ctx, step);
+      } catch (error) {
+        const info = errorInfo(error, "WORKFLOW_STEP_FAILED");
+        if (info.code === "WORKFLOW_OWNER_LOST") throw error;
+        if (signal.aborted || store.isCancelRequested(runId) || (error instanceof MoldeskError && error.code === "OPERATION_CANCELLED")) {
+          finishCancelled("The run was cancelled while tool dependencies were verified.");
+          continue;
+        }
+        failure = { code: info.code, message: `Step "${step.id}": ${info.message}` };
+        store.finishAttempt(attempt.attemptId, "failed", { error: info, ownerId: owner.id });
+        blocked.add(step.id);
+        continue;
+      }
+    }
 
     if (cacheKey) {
       let hit: WorkflowNativeAttemptOutputs | undefined;

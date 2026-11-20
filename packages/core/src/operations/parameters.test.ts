@@ -36,4 +36,33 @@ describe("validateProvidedOperationParameters", () => {
     expect(validateProvidedOperationParameters(tool, { a: "1" }).errors.length).toBe(1);
     expect(validateProvidedOperationParameters(tool, {}).errors).toEqual([]);
   });
+  describe("tool parameter rules", () => {
+    const contract = {
+      parameters: [
+        { name: "selector", type: "string" as const, required: true },
+        { name: "chain_a", type: "string" as const },
+        { name: "chain_b", type: "string" as const },
+        { name: "radius", type: "number" as const, default: 5, min: 0, max: 30 },
+        { name: "multimer", type: "boolean" as const, default: false },
+      ],
+      parameterDefaults: { dynamic: [], random: [], resolution: "execution-preflight" as const },
+      parameterRules: [
+        { kind: "nonempty" as const, parameter: "selector" },
+        { kind: "distinct" as const, parameters: ["chain_a", "chain_b"] as [string, string] },
+        { kind: "exclusive-minimum" as const, parameter: "radius", value: 0 },
+        { kind: "forbids-when" as const, parameter: "multimer", equals: true, forbidden: ["chain_a", "chain_b"] },
+      ],
+    };
+    it("accepts valid values", () => {
+      expect(validateProvidedOperationParameters(contract, { selector: "A:1", chain_a: "A", chain_b: "B" }).errors).toEqual([]);
+    });
+    it("rejects whitespace-only, equal, zero and forbidden values", () => {
+      const names = (supplied: Record<string, string>) => validateProvidedOperationParameters(contract, supplied).errors.map((e) => e.name);
+      expect(names({ selector: "   " })).toEqual(["selector"]);
+      expect(names({ selector: "A", chain_a: "A", chain_b: "A" })).toEqual(["chain_b"]);
+      expect(names({ selector: "A", radius: "0" })).toEqual(["radius"]);
+      expect(names({ selector: "A", multimer: "true", chain_a: "A" })).toEqual(["chain_a"]);
+      expect(names({ selector: "A", multimer: "false", chain_a: "A" })).toEqual([]);
+    });
+  });
 });

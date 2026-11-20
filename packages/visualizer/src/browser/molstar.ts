@@ -476,6 +476,38 @@ export class Viewer {
     return this.plugin.helpers.viewportScreenshot!.getImageDataUri();
   }
 
+  /** Resize the plugin canvas after its container changed size. */
+  handleResize(): void {
+    this.plugin.canvas3d?.handleResize();
+  }
+
+  /** Force pending representation updates into the scene and wait for the next frames (bounded, no fixed sleep). */
+  async settle(maxFrames = 6): Promise<void> {
+    const canvas3d = this.plugin.canvas3d;
+    if (!canvas3d) throw new Error("The 3D canvas is not available.");
+    for (let frame = 0; frame < maxFrames; frame++) {
+      canvas3d.commit(true);
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    }
+  }
+
+  /**
+   * PNG of the molecular viewport at exactly width x height pixels, as a data URI. Uses Mol*'s own
+   * screenshot helper (image pass), never a screenshot of the page.
+   */
+  async renderPng(options: { width: number; height: number; transparent: boolean }): Promise<string> {
+    const helper = this.plugin.helpers.viewportScreenshot;
+    if (!helper) throw new Error("Mol* screenshot helper is unavailable.");
+    helper.behaviors.values.next({
+      ...helper.behaviors.values.value,
+      resolution: { name: "custom", params: { width: options.width, height: options.height } },
+      format: { name: "png", params: {} },
+      transparent: options.transparent,
+      axes: { name: "off", params: {} },
+    });
+    return helper.getImageDataUri();
+  }
+
   dispose(): void {
     this.plugin.dispose();
   }

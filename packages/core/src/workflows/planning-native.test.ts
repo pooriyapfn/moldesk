@@ -57,14 +57,14 @@ const MPNN = wf(
 );
 
 describe("planWorkflow for moldesk.ai/v1alpha2", () => {
-  it("plans native ProteinMPNN with a contract snapshot, shape 2 and a stable plan ID", async () => {
+  it("plans native ProteinMPNN with a contract snapshot, shape 3 and a stable plan ID", async () => {
     const paths = home();
     installFakeModel(paths, "proteinmpnn");
     const a = await planWorkflow(MPNN, { inputs: { backbone: PDB }, paths });
     expect(a.diagnostics).toEqual([]);
     const plan = a.plan!;
-    expect(plan.schemaVersion).toBe(2);
-    if (plan.schemaVersion !== 2) throw new Error("unreachable");
+    expect(plan.schemaVersion).toBe(3);
+    if (plan.schemaVersion !== 3) throw new Error("unreachable");
     expect(plan.apiVersion).toBe("moldesk.ai/v1alpha2");
     expect(plan.steps[0]!.operationContractFingerprint).toMatch(/^[0-9a-f]{64}$/);
     expect(plan.steps[0]!.parameters.supplied).toEqual({ num_seq_per_target: "2" });
@@ -130,7 +130,7 @@ describe("planWorkflow for moldesk.ai/v1alpha2", () => {
     const result = await planWorkflow(text, { inputs: { job: path.join(dir, "job.json") }, paths, workspaceRoot: dir, cwd: dir });
     expect(result.diagnostics).toEqual([]);
     const plan = result.plan!;
-    if (plan.schemaVersion !== 2) throw new Error("unreachable");
+    if (plan.schemaVersion !== 3) throw new Error("unreachable");
     const files = plan.companions[0]!.files;
     expect(files.map((f) => f.id)).toEqual(["ligand", "protein"]);
     expect(files[1]).toMatchObject({ declaredSourcePath: "protein.pdb", fileName: "protein.pdb" });

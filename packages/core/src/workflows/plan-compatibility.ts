@@ -2,10 +2,11 @@ import { isOperationPlainObject, validateOperationPlainData } from "@moldesk/ada
 import { MoldeskError } from "../errors.js";
 import { digest } from "../hash.js";
 import { canonicalize } from "./canonical.js";
-import type { WorkflowPlan, WorkflowPlanV2 } from "./compiler.js";
+import { isNativeWorkflowPlan, type WorkflowPlan, type WorkflowPlanV2, type WorkflowPlanStepV3, type WorkflowPlanV3 } from "./compiler.js";
 import { defaultWorkflowOperationCatalog, type WorkflowOperationCatalog } from "./operations.js";
 import { currentWorkflowImplementationIdentity } from "./implementation-identity.js";
-import { validateStoredPlanV2 } from "./stored-plan-v2.js";
+import { toolDefinitionSha256 } from "../operations/tool-identity.js";
+import { validateStoredPlanV2, validateStoredPlanV3 } from "./stored-plan-v2.js";
 
 const SHA256 = /^[0-9a-f]{64}$/;
 const SAFE_ID = /^[a-z][a-z0-9_-]{0,63}$/;
@@ -18,7 +19,7 @@ const invalid = (message: string): MoldeskError =>
   error("WORKFLOW_PLAN_INVALID", `Stored workflow plan is damaged: ${message}`, "Plan the workflow again.");
 
 /** Canonical identity of a shape-2 plan: everything except the ID and the diagnostics echo. */
-export function computeWorkflowPlanIdV2(plan: Omit<WorkflowPlanV2, "planId" | "diagnostics">): string {
+export function computeWorkflowPlanIdV2(plan: Omit<WorkflowPlanV2 | WorkflowPlanV3, "planId" | "diagnostics">): string {
   const { schemaVersion, apiVersion, execution, workflowSha256, inputs, steps, edges, requirements, companions } = plan;
   return digest(canonicalize({ schemaVersion, apiVersion, execution, workflowSha256, inputs, steps, edges, requirements, companions }));
 }
@@ -39,7 +40,7 @@ export function parseStoredWorkflowPlan(json: string): WorkflowPlan {
   if (issues.length > 0) throw invalid(issues[0]!);
   if (!isOperationPlainObject(value)) throw invalid("it is not an object.");
   const version = value["schemaVersion"];
-  if (version !== 1 && version !== 2) {
+  if (version !== 1 && version !== 2 && version !== 3) {
     throw error(
       "WORKFLOW_PLAN_VERSION_UNSUPPORTED",
       `Stored workflow plan uses unsupported plan schema ${String(version)}.`,
@@ -71,7 +72,7 @@ export function parseStoredWorkflowPlan(json: string): WorkflowPlan {
   }
   if (version === 1) return value as unknown as WorkflowPlan;
 
-  const plan = validateStoredPlanV2(value);
+  const plan = version === 3 ? validateStoredPlanV3(value) : validateStoredPlanV2(value);
   const { planId, diagnostics: _diagnostics, ...body } = plan;
   if (computeWorkflowPlanIdV2(body) !== planId) throw invalid("its plan ID does not match its contents.");
   return plan;
@@ -90,7 +91,7 @@ export function workflowPlanBindingDrift(
   plan: WorkflowPlan,
   catalog: WorkflowOperationCatalog = defaultWorkflowOperationCatalog(),
 ): WorkflowBindingDrift[] {
-  if (plan.schemaVersion !== 2) return [];
+  if (!isNativeWorkflowPlan(plan)) return [];
   const drift: WorkflowBindingDrift[] = [];
   for (const step of plan.steps) {
     const current = catalog.resolve(step.uses, plan.apiVersion);
@@ -103,6 +104,29 @@ export function workflowPlanBindingDrift(
     }
     if ((current.preset?.bindingFingerprint ?? null) !== (step.preset?.bindingFingerprint ?? null)) {
       drift.push({ stepId: step.id, reason: "the compatibility preset changed." });
+    }
+    const toolMeta = (step as WorkflowPlanStepV3).tool;
+    if (toolMeta) {
+      // Tool steps are versioned by their own definition identity, independent of the package version.
+      const definition = catalog.tools?.get(step.uses);
+      if (!definition) {
+        drift.push({ stepId: step.id, reason: `no executable integration is registered for "${step.uses}".` });
+      } else {
+        const currentSha = toolDefinitionSha256({
+          contract: definition.contract,
+          implementationVersion: definition.implementationVersion,
+          reportDataSchema: definition.reportDataSchema,
+        });
+        if (definition.implementationVersion !== toolMeta.identity.implementationVersion) {
+          drift.push({ stepId: step.id, reason: "the tool implementation version changed." });
+        } else if (currentSha !== toolMeta.definitionSha256) {
+          drift.push({ stepId: step.id, reason: "the tool definition or report schema changed." });
+        }
+        if ((definition.contract.effects?.network ?? "none") !== toolMeta.identity.effects.network) {
+          drift.push({ stepId: step.id, reason: "the tool's declared effects changed." });
+        }
+      }
+      continue;
     }
     const now = currentWorkflowImplementationIdentity();
     const recorded = step.implementation;

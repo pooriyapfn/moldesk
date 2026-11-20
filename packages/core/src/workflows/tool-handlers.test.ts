@@ -26,6 +26,42 @@ describe("tool handler table", () => {
     }
   });
 
+  it("is only the legacy compatibility facade: the registry owns every handler key, and newer tools never appear here", async () => {
+    const { getDefaultToolRegistry } = await import("../operations/tools/catalog.js");
+    const registry = getDefaultToolRegistry();
+    for (const key of toolHandlerKeys()) expect(registry.getByHandler(key), key).toBeDefined();
+    const legacyContracts = BUILTIN_TOOL_OPERATION_CONTRACTS.map((c) => c.execution.handler);
+    expect(toolHandlerKeys()).toEqual(legacyContracts);
+    expect(registry.list().length).toBeGreaterThan(toolHandlerKeys().length);
+  });
+
+  it("is derived from the registry: it runs the registered definitions through the generic runner and re-implements nothing", async () => {
+    const source = fs.readFileSync(path.join(import.meta.dirname, "tool-handlers.ts"), "utf8");
+    expect(source).toMatch(/runToolOperation/);
+    expect(source).toMatch(/getDefaultToolRegistry/);
+    for (const kernel of [/analyzeStructureFile/, /parseStructure/, /readStructureInput/, /atomicWrite/]) expect(source).not.toMatch(kernel);
+
+    const attemptDir = temp();
+    const out = await getToolHandler("structure-analysis").run({
+      stepId: "analyze",
+      inputs: { structure: { path: PDB, sha256: sha(PDB) } },
+      attemptDir,
+      signal: new AbortController().signal,
+    });
+    // The runner's confined work directory holds the published file; the facade keeps the historical shape.
+    expect(path.relative(attemptDir, out["report"]!.path).startsWith(`work${path.sep}`)).toBe(true);
+    expect(Object.keys(out)).toEqual(["report"]);
+  });
+
+  it("keeps the historical error codes for a structure without a protein chain", async () => {
+    const dir = temp();
+    const file = path.join(dir, "ligand.pdb");
+    fs.writeFileSync(file, "HETATM    1  O   HOH A   1       0.000   0.000   0.000  1.00  0.00           O\nEND\n");
+    await expect(
+      getToolHandler("import-structure").run({ stepId: "s", inputs: { file: { path: file, sha256: sha(file) } }, attemptDir: path.join(dir, "a"), signal: new AbortController().signal, runRoot: dir }),
+    ).rejects.toMatchObject({ code: "WORKFLOW_STRUCTURE_NO_PROTEIN" });
+  });
+
   it("rejects unknown, inherited and non-string keys without loading anything", () => {
     for (const key of ["nope", "__proto__", "constructor", "toString", "hasOwnProperty", "../x", "node:fs", "", undefined, 3, null]) {
       expect(() => getToolHandler(key), String(key)).toThrowError(expect.objectContaining({ code: "WORKFLOW_TOOL_HANDLER_UNSUPPORTED" }));
@@ -46,7 +82,9 @@ describe("tool handler table", () => {
       attemptDir: temp(),
       signal: new AbortController().signal,
     });
-    expect(out["structure"]).toEqual({ path: PDB, extension: ".pdb", legacyFormat: "pdb" });
+    // The generic runner publishes a verified copy in the attempt directory; bytes are unchanged.
+    expect(out["structure"]).toMatchObject({ extension: ".pdb", legacyFormat: "pdb" });
+    expect(sha(out["structure"]!.path)).toBe(sha(PDB));
   });
 
   it("import-structure rejects a changed hash and a cancelled run", async () => {
@@ -76,7 +114,7 @@ describe("tool handler table", () => {
 
     const other = path.join(temp(), "current.pdb");
     fs.copyFileSync(PDB, other);
-    const materialized = handler.rematerializeCacheHit!({
+    const materialized = await handler.rematerializeCacheHit!({
       stepId: "analyze",
       output: "report",
       cachedPath: report.path,

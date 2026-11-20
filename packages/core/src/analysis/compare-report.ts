@@ -73,17 +73,26 @@ function tooMany(side: string): MoldeskError {
 export interface ComparisonReportOptions {
   outputPath: string;
   deviationThreshold?: number;
+  /**
+   * Largest accepted threshold in angstrom. The legacy `moldesk compare --report` keeps the historical
+   * limit of 100; the versioned `moldesk/comparison-report@1` tool declares only "greater than 0" in
+   * its contract and passes `Infinity` so metadata validation and execution agree.
+   */
+  maxDeviationThreshold?: number;
+  /** When true, 0 is a valid threshold (inclusive minimum). Default false: strictly greater than 0. */
+  allowZeroDeviationThreshold?: boolean;
   env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
   /** Test seam; defaults to the installed viewer bundle. */
   bundle?: ViewerBundle;
 }
 
-export function checkDeviationThreshold(value: number): number {
-  if (!Number.isFinite(value) || value <= 0 || value > MAX_DEVIATION_THRESHOLD) {
+export function checkDeviationThreshold(value: number, max: number = MAX_DEVIATION_THRESHOLD, allowZero = false): number {
+  if (!Number.isFinite(value) || value < 0 || (value === 0 && !allowZero) || value > max) {
     throw new MoldeskError({
       code: "INVALID_COMPARE_ARGS",
       message: `Invalid deviation threshold ${value}.`,
-      remediation: `Use a number of Å greater than 0 and at most ${MAX_DEVIATION_THRESHOLD}.`,
+      remediation: `Use a number of Å ${allowZero ? "of at least 0" : "greater than 0"}${Number.isFinite(max) ? ` and at most ${max}` : ""}.`,
     });
   }
   return value;
@@ -91,7 +100,11 @@ export function checkDeviationThreshold(value: number): number {
 
 /** Builds and writes the overlay report for a finished comparison. */
 export async function createComparisonReport(result: CompareResult, options: ComparisonReportOptions): Promise<PublishedReport & { deviationThreshold: number; residuesAboveThreshold: number }> {
-  const threshold = checkDeviationThreshold(options.deviationThreshold ?? DEFAULT_DEVIATION_THRESHOLD);
+  const threshold = checkDeviationThreshold(options.deviationThreshold ?? DEFAULT_DEVIATION_THRESHOLD, options.maxDeviationThreshold, options.allowZeroDeviationThreshold);
+  const cancelled = (): void => {
+    if (options.signal?.aborted) throw new MoldeskError({ code: "COMPARE_CANCELLED", message: "The comparison report was cancelled.", remediation: "Run the comparison again." });
+  };
+  cancelled();
   const bytes = (side: "a" | "b"): Buffer => {
     const input = result.inputs[side];
     const data = fs.readFileSync(input.path);
@@ -164,5 +177,6 @@ export async function createComparisonReport(result: CompareResult, options: Com
   } catch (error) {
     throw asMoldeskError(error);
   }
+  cancelled();
   return { ...(await publishReport(exported, id, options)), deviationThreshold: threshold, residuesAboveThreshold: above.length };
 }

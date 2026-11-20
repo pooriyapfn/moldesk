@@ -1,0 +1,50 @@
+# Registered CPU tools on one structure: import, analyze (any polymer), inspect a selection and
+# project single metrics. Every report is a moldesk.tool-report JSON file. Confidence is declared-only:
+# pLDDT comes from embedded ModelCIF metrics or the explicit bfactor_is_plddt flag, never from
+# neighbouring files.
+apiVersion: moldesk.ai/v1alpha2
+kind: Workflow
+metadata:
+  name: tool-analysis-metrics
+  version: 0.1.0
+spec:
+  inputs:
+    structure:
+      value:
+        kind: file
+        semantic: structure
+        formats: [.pdb, .ent, .cif, .mmcif]
+  execution:
+    backend: local
+    cache: true
+    max_parallel: 1
+  steps:
+    - id: import
+      uses: moldesk/import-structure@1
+      with:
+        file: ${inputs.structure}
+    - id: analysis
+      uses: moldesk/structure-analysis@2
+      needs: [import]
+      with:
+        structure: ${steps.import.outputs.structure}
+      parameters:
+        bfactor_is_plddt: "false"
+    - id: inspect
+      uses: moldesk/structure-inspect@1
+      needs: [import]
+      with:
+        structure: ${steps.import.outputs.structure}
+      parameters:
+        selector: "A:1-5"
+        radius: "5"
+    - id: radius
+      uses: moldesk/metric-radius-of-gyration@1
+      needs: [import]
+      with:
+        structure: ${steps.import.outputs.structure}
+    - id: chains
+      uses: moldesk/metric-chain-summary@1
+      needs: [import]
+      with:
+        structure: ${steps.import.outputs.structure}

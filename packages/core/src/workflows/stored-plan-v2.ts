@@ -5,7 +5,8 @@ import { operationContractFingerprint } from "../operations/fingerprint.js";
 import { validateProvidedOperationParameters } from "../operations/parameters.js";
 import { validateOperationContract } from "../operations/validation.js";
 import { canonicalSha256 } from "./canonical.js";
-import type { WorkflowPlanV2 } from "./compiler.js";
+import type { WorkflowNativePlan, WorkflowPlanV2, WorkflowPlanV3 } from "./compiler.js";
+import { validateStoredToolMetadata } from "./stored-plan-v3.js";
 import { contractPorts } from "./operations.js";
 import { checkAssignable, type WorkflowCardinality } from "./typing.js";
 import { WORKFLOW_API_VERSION_V1ALPHA2, operationVersion } from "./versions.js";
@@ -73,6 +74,15 @@ interface StepFacts {
  * against its stored contract. The caller still verifies the canonical plan ID afterwards.
  */
 export function validateStoredPlanV2(value: Obj): WorkflowPlanV2 {
+  return validateStoredNativePlan(value, 2) as WorkflowPlanV2;
+}
+
+/** Shape-3 plans: the shape-2 rules plus mandatory tool metadata on every tool step. */
+export function validateStoredPlanV3(value: Obj): WorkflowPlanV3 {
+  return validateStoredNativePlan(value, 3) as WorkflowPlanV3;
+}
+
+function validateStoredNativePlan(value: Obj, shape: 2 | 3): WorkflowNativePlan {
   if (value["apiVersion"] !== WORKFLOW_API_VERSION_V1ALPHA2) throw invalid("apiVersion is unsupported for shape-2 plans.");
   const execution = obj(value["execution"], "execution");
   if (execution["backend"] !== "local" || typeof execution["cache"] !== "boolean" || execution["max_parallel"] !== 1) {
@@ -123,6 +133,10 @@ export function validateStoredPlanV2(value: Obj): WorkflowPlanV2 {
     exactKeys(impl, ["name", "version", "analysis"], `${at}.implementation`);
     for (const field of ["name", "version", "analysis"]) str(impl[field], `${at}.implementation.${field}`);
 
+    if (shape === 2 && step["tool"] !== undefined) throw invalid(`step "${id}" carries tool metadata, which shape-2 plans do not use.`);
+    if (shape === 2 && contract.kind === "tool" && contract.requirements.installation !== "none") {
+      throw invalid(`step "${id}" declares tool dependencies, which shape-2 plans cannot carry.`);
+    }
     facts.set(id, { id, contract, needs, outputs: expected.outputs, inputs: expected.inputs });
   });
 
@@ -206,6 +220,7 @@ export function validateStoredPlanV2(value: Obj): WorkflowPlanV2 {
     if (!same(provided.supplied, parameters["supplied"])) throw invalid(`step "${fact.id}" supplied parameters are malformed.`);
     if (!same(provided.staticValues, parameters["staticValues"])) throw invalid(`step "${fact.id}" static parameter values disagree with its contract.`);
     if (!same(provided.unresolved, parameters["deferred"])) throw invalid(`step "${fact.id}" deferred parameters disagree with its contract.`);
+    if (shape === 3) validateStoredToolMetadata(fact.id, fact.contract, step, invalid);
   });
 
   // Requirements: exactly one per step, agreeing with the contract.
@@ -285,5 +300,5 @@ export function validateStoredPlanV2(value: Obj): WorkflowPlanV2 {
   for (const fact of facts.values()) {
     if (fact.contract.kind === "model" && !groups.has(fact.id)) throw invalid(`step "${fact.id}" is missing its companion inventory.`);
   }
-  return value as unknown as WorkflowPlanV2;
+  return value as unknown as WorkflowNativePlan;
 }

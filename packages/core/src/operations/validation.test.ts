@@ -145,4 +145,52 @@ describe("validateOperationContract", () => {
     expect(validateOperationContract(m)).toEqual(first);
     expect(first.every((e) => e.startsWith('Operation "moldesk/model/boltz@1": contract.'))).toBe(true);
   });
+
+  describe("tool dependency, effects and parameter-rule extensions", () => {
+    const extended = () => {
+      const t = tool();
+      t.id = "acme/ext@1";
+      t.requirements = { installation: "tool-dependencies", dependencies: [{ id: "usalign" }] };
+      t.effects = { network: "public-read" };
+      t.parameters = [
+        { name: "a", type: "string" },
+        { name: "b", type: "string" },
+        { name: "radius", type: "number", default: 5, min: 0, max: 30 },
+        { name: "multimer", type: "boolean", default: false },
+      ];
+      t.parameterRules = [
+        { kind: "nonempty", parameter: "a" },
+        { kind: "distinct", parameters: ["a", "b"] },
+        { kind: "exclusive-minimum", parameter: "radius", value: 0 },
+        { kind: "forbids-when", parameter: "multimer", equals: true, forbidden: ["a", "b"] },
+      ];
+      return t;
+    };
+    it("accepts a fully extended tool and legacy tools without the new fields", () => {
+      expect(validateOperationContract(extended())).toEqual([]);
+      expect(validateOperationContract(tool())).toEqual([]);
+    });
+    it("rejects bad dependencies, effects and rules", () => {
+      const empty = extended(); empty.requirements.dependencies = [];
+      expect(errs(empty)).toContain("nonempty array");
+      const dup = extended(); dup.requirements.dependencies = [{ id: "x" }, { id: "x" }];
+      expect(errs(dup)).toContain("duplicated");
+      const badId = extended(); badId.requirements.dependencies = [{ id: "Bad Id" }];
+      expect(errs(badId)).toContain("dependencies[0].id");
+      const extra = extended(); extra.requirements.dependencies = [{ id: "x", path: "/bin/x" }];
+      expect(errs(extra)).toContain('unknown field "path"');
+      const modelReq = extended(); modelReq.requirements = { installation: "ready" };
+      expect(errs(modelReq)).toContain("installation");
+      const net = extended(); net.effects = { network: "url", url: "http://x" };
+      expect(errs(net)).toContain("contract.effects");
+      const rule = extended(); rule.parameterRules = [{ kind: "nonempty", parameter: "missing" }];
+      expect(errs(rule)).toContain("declared parameter");
+      const kind = extended(); kind.parameterRules = [{ kind: "eval", code: "x" }];
+      expect(errs(kind)).toContain("kind must be");
+      const type = extended(); type.parameterRules = [{ kind: "exclusive-minimum", parameter: "a", value: 0 }];
+      expect(errs(type)).toContain("number parameter");
+      const model1 = model(); model1.effects = { network: "none" };
+      expect(errs(model1)).toContain('unknown field "effects"');
+    });
+  });
 });

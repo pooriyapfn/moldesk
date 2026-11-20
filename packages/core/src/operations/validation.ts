@@ -83,6 +83,78 @@ function validateValueDescriptor(value: unknown, path: string, errors: string[])
   }
 }
 
+const TOOL_EXTRA_FIELDS = ["effects", "parameterRules"];
+const DEPENDENCY_ID = /^[a-z][a-z0-9-]*$/;
+
+function validateToolParameterRules(
+  rules: unknown,
+  parameters: unknown,
+  errors: string[],
+): void {
+  const at = "contract.parameterRules";
+  if (!Array.isArray(rules)) {
+    errors.push(`${at} must be an array.`);
+    return;
+  }
+  const descriptors = new Map<string, Record<string, unknown>>();
+  if (Array.isArray(parameters)) {
+    for (const entry of parameters) {
+      if (isOperationPlainObject(entry) && typeof entry.name === "string") descriptors.set(entry.name, entry);
+    }
+  }
+  const declared = (name: unknown, path: string): Record<string, unknown> | undefined => {
+    if (typeof name !== "string" || !descriptors.has(name)) {
+      errors.push(`${path} must name a declared parameter.`);
+      return undefined;
+    }
+    return descriptors.get(name);
+  };
+  rules.forEach((rule, index) => {
+    const path = `${at}[${index}]`;
+    if (!isOperationPlainObject(rule)) {
+      errors.push(`${path} must be a plain object.`);
+      return;
+    }
+    if (rule.kind === "nonempty") {
+      keys(rule, ["kind", "parameter"], ["parameter"], path, errors);
+      const param = declared(rule.parameter, `${path}.parameter`);
+      if (param && param.type !== "string") errors.push(`${path}.parameter must be a string parameter.`);
+    } else if (rule.kind === "distinct") {
+      keys(rule, ["kind", "parameters"], ["parameters"], path, errors);
+      const list = rule.parameters;
+      if (!Array.isArray(list) || list.length !== 2) {
+        errors.push(`${path}.parameters must be a pair of parameter names.`);
+      } else {
+        const [a, b] = list.map((name, i) => declared(name, `${path}.parameters[${i}]`));
+        if (list[0] === list[1]) errors.push(`${path}.parameters must name two different parameters.`);
+        if (a && b && a.type !== b.type) errors.push(`${path}.parameters must have the same type.`);
+      }
+    } else if (rule.kind === "exclusive-minimum") {
+      keys(rule, ["kind", "parameter", "value"], ["parameter", "value"], path, errors);
+      const param = declared(rule.parameter, `${path}.parameter`);
+      if (param && param.type !== "number") errors.push(`${path}.parameter must be a number parameter.`);
+      if (typeof rule.value !== "number" || !Number.isFinite(rule.value)) errors.push(`${path}.value must be a finite number.`);
+    } else if (rule.kind === "forbids-when") {
+      keys(rule, ["kind", "parameter", "equals", "forbidden"], ["parameter", "equals", "forbidden"], path, errors);
+      const param = declared(rule.parameter, `${path}.parameter`);
+      if (param && typeof rule.equals !== param.type) errors.push(`${path}.equals must match the parameter type.`);
+      if (!Array.isArray(rule.forbidden) || rule.forbidden.length === 0) {
+        errors.push(`${path}.forbidden must be a nonempty array.`);
+      } else {
+        const seen = new Set<unknown>();
+        rule.forbidden.forEach((name, i) => {
+          declared(name, `${path}.forbidden[${i}]`);
+          if (name === rule.parameter) errors.push(`${path}.forbidden[${i}] must not be the controlling parameter.`);
+          if (seen.has(name)) errors.push(`${path}.forbidden[${i}] "${String(name)}" is duplicated.`);
+          seen.add(name);
+        });
+      }
+    } else {
+      errors.push(`${path}.kind must be "nonempty", "distinct", "exclusive-minimum" or "forbids-when".`);
+    }
+  });
+}
+
 const BASE_FIELDS = [
   "schemaVersion",
   "id",
@@ -116,7 +188,8 @@ export function validateOperationContract(contract: unknown): string[] {
   const addAll = (messages: readonly string[]): void => messages.forEach(add);
 
   const kind = contract.kind;
-  const kindFields = kind === "model" ? [...BASE_FIELDS, "model"] : BASE_FIELDS;
+  const kindFields =
+    kind === "model" ? [...BASE_FIELDS, "model"] : kind === "tool" ? [...BASE_FIELDS, ...TOOL_EXTRA_FIELDS] : BASE_FIELDS;
   const own: string[] = [];
   keys(contract, kindFields, ["schemaVersion", "id", "summary", "kind", "inputs", "outputs", "parameters", "parameterDefaults", "companions", "policies", "execution", "requirements"], "contract", own);
   addAll(own);
@@ -379,13 +452,60 @@ export function validateOperationContract(contract: unknown): string[] {
     }
     if (isOperationPlainObject(requirements)) {
       const e: string[] = [];
-      keys(requirements, ["installation"], ["installation"], "contract.requirements", e);
-      addAll(e);
-      if (requirements.installation !== undefined && requirements.installation !== "none") {
-        add('contract.requirements.installation must be "none" for a tool contract.');
+      if (requirements.installation === "tool-dependencies") {
+        keys(requirements, ["installation", "dependencies"], ["installation", "dependencies"], "contract.requirements", e);
+        addAll(e);
+        const deps = requirements.dependencies;
+        if (deps !== undefined) {
+          if (!Array.isArray(deps) || deps.length === 0) {
+            add("contract.requirements.dependencies must be a nonempty array.");
+          } else {
+            const seen = new Set<string>();
+            deps.forEach((dep, index) => {
+              const at = `contract.requirements.dependencies[${index}]`;
+              if (!isOperationPlainObject(dep)) return add(`${at} must be a plain object.`);
+              const de: string[] = [];
+              keys(dep, ["id"], ["id"], at, de);
+              addAll(de);
+              if (dep.id !== undefined) {
+                if (typeof dep.id !== "string" || !DEPENDENCY_ID.test(dep.id) || OPERATION_DANGEROUS_KEYS.includes(dep.id)) {
+                  add(`${at}.id must match ${String(DEPENDENCY_ID)}.`);
+                } else if (seen.has(dep.id)) {
+                  add(`${at}.id "${dep.id}" is duplicated.`);
+                } else {
+                  seen.add(dep.id);
+                }
+              }
+            });
+          }
+        }
+      } else {
+        keys(requirements, ["installation"], ["installation"], "contract.requirements", e);
+        addAll(e);
+        if (requirements.installation !== undefined && requirements.installation !== "none") {
+          add('contract.requirements.installation must be "none" or "tool-dependencies" for a tool contract.');
+        }
       }
     } else if (requirements !== undefined) {
       add("contract.requirements must be a plain object.");
+    }
+    const effects = contract.effects;
+    if (effects !== undefined) {
+      if (!isOperationPlainObject(effects)) {
+        add("contract.effects must be a plain object.");
+      } else {
+        const e: string[] = [];
+        keys(effects, ["network"], ["network"], "contract.effects", e);
+        addAll(e);
+        if (effects.network !== undefined && effects.network !== "none" && effects.network !== "public-read") {
+          add('contract.effects.network must be "none" or "public-read".');
+        }
+      }
+    }
+    if (contract.parameterRules !== undefined) {
+      const e: string[] = [];
+      validateToolParameterRules(contract.parameterRules, paramErrors.length === 0 ? contract.parameters : undefined, e);
+      addAll(e);
     }
   }
   return errors;

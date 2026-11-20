@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isWithinRoot, type MoldeskPaths } from "@moldesk/runtime";
 import { MoldeskError } from "../errors.js";
-import { assertOperationDirectory } from "../operations/artifacts.js";
+import { ensureToolDirectory } from "../operations/tool-workspace.js";
 import { sha256File } from "../hash.js";
 import { resolveWorkflowModelRequirement, type WorkflowModelRequirement } from "./compiler.js";
 import type { WorkflowErrorInfo } from "./store.js";
@@ -165,38 +165,21 @@ export function verifyModelRequirement(planned: WorkflowModelRequirement, paths:
 }
 
 /**
- * Creates `target` under `root` one component at a time. Every existing component is validated with
- * the shared `assertOperationDirectory` (no symlinks anywhere, including ones that stay inside the
- * root; supported OS aliases such as /tmp and /var are tolerated) before anything is created beneath
- * it, so nothing is ever written through a symlinked or escaping path.
+ * Workflow-facing wrapper around the shared confined directory creation in
+ * `operations/tool-workspace.ts`. Translates its artifact errors into workflow errors.
  */
 export function ensureManagedDirectory(root: string, target: string): void {
-  const base = path.resolve(root);
   const absolute = path.resolve(target);
-  const unsafe = (detail: string): MoldeskError =>
-    workflowError(
-      "WORKFLOW_ARTIFACT_OUTSIDE_RUN",
-      `Managed directory is not a confined regular directory: ${absolute} (${detail}).`,
-      "Start a new run from a fresh approval; do not reuse this run directory.",
-    );
-  if (!isWithinRoot(base, absolute)) throw unsafe("outside its root");
   try {
-    assertOperationDirectory(base, base);
-    let current = base;
-    for (const part of path.relative(base, absolute).split(path.sep).filter(Boolean)) {
-      current = path.join(current, part);
-      let present = true;
-      try {
-        fs.lstatSync(current);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        present = false;
-      }
-      if (!present) fs.mkdirSync(current, { mode: 0o700 });
-      assertOperationDirectory(current, base);
-    }
+    ensureToolDirectory(root, target);
   } catch (error) {
-    if (error instanceof MoldeskError && error.code === "OPERATION_ARTIFACT_INVALID") throw unsafe(error.message);
+    if (error instanceof MoldeskError && error.code === "OPERATION_ARTIFACT_INVALID") {
+      throw workflowError(
+        "WORKFLOW_ARTIFACT_OUTSIDE_RUN",
+        `Managed directory is not a confined regular directory: ${absolute} (${error.message}).`,
+        "Start a new run from a fresh approval; do not reuse this run directory.",
+      );
+    }
     throw error;
   }
 }

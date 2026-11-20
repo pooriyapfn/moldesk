@@ -169,3 +169,9 @@ Shared-contract-driven workflow validation/planning/discovery, parameter and com
 before approval, native collection persistence as workflow ports, stored-run compatibility
 integration and schema/compiler/store/describe changes are **step 3**. Broad end-to-end reuse and
 generic tool execution are **step 4**.
+
+## Tools use a sibling runner
+
+Registered CPU and local-process tools run through `runToolOperation`, which shares the model runner's
+verification, confinement and cancellation principles but executes compiled tool integrations. See
+[Generic tool integrations](generic-tool-integrations.md).

@@ -23,14 +23,15 @@ import {
   type WorkflowModelRequirement,
   type WorkflowPlan,
   type WorkflowPlanV1,
-  type WorkflowPlanV2,
+  type WorkflowNativePlan,
+  isNativeWorkflowPlan,
   type WorkflowPlanStep,
   type WorkflowResolvedInput,
 } from "./compiler.js";
 import type { WorkflowValueType } from "./operations.js";
 import { executeWorkflowModelStep, getWorkflowExecutionPolicies } from "./model-step.js";
-import { defaultWorkflowOperationCatalog } from "./operations.js";
-import { runNativePlan, stageNativeRunDirectory } from "./native-run.js";
+import { defaultWorkflowOperationCatalog, type WorkflowOperationCatalog } from "./operations.js";
+import { runNativePlan, stageNativeRunDirectory, verifyPlanToolDependencies } from "./native-run.js";
 import { verifyWorkflowPlanBindings } from "./plan-compatibility.js";
 import { WORKFLOW_API_VERSION_V1ALPHA1 } from "./versions.js";
 import { getToolHandler } from "./tool-handlers.js";
@@ -64,6 +65,8 @@ export interface WorkflowExecutionOptions {
   onLog?: (stream: "stdout" | "stderr", chunk: string) => void;
   /** Injected for tests and for future non-Python runtimes. */
   runtimeProvider?: RuntimeProvider;
+  /** Operation catalog used for drift checks and tool lookup; defaults to the bundled one. */
+  catalog?: WorkflowOperationCatalog;
 }
 
 export interface SubmittedWorkflowRun {
@@ -401,7 +404,7 @@ async function executeLegacyTool(
   if (entry.contract.kind !== "tool") throw workflowError("WORKFLOW_OPERATION_UNKNOWN", `Step "${step.id}" is not a tool operation.`, "Use a supported workflow operation.");
   const handler = getToolHandler(entry.contract.execution.handler);
   const inputs = Object.fromEntries(Object.keys(bindings).map((port) => [port, { path: inputPath(bindings, port, runDir), sha256: bindings[port]!.sha256 }]));
-  const produced = await handler.run({ stepId: step.id, inputs, attemptDir, signal });
+  const produced = await handler.run({ stepId: step.id, inputs, attemptDir, signal, runRoot: runDir });
   const ports = entry.ports[WORKFLOW_API_VERSION_V1ALPHA1]!.outputs;
   const outputs: Record<string, WorkflowStepOutput> = {};
   for (const [name, out] of Object.entries(produced)) {
@@ -503,14 +506,26 @@ function ownerBusyError(store: WorkflowStore, run: WorkflowRunRecord): MoldeskEr
   );
 }
 
+function throwIfSubmissionCancelled(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) {
+    throw workflowError(
+      "WORKFLOW_RUN_CANCELLED",
+      "The workflow submission was cancelled before the run was created.",
+      "Submit the same approval again when ready; it was not consumed.",
+    );
+  }
+}
+
 /**
- * Stages the resolved inputs and atomically consumes the approval. A duplicate submission
+ * Stages the resolved inputs and atomically consumes the approval.
+ * Async because shape-3 tool dependencies are re-resolved first; an aborted `signal` (checked after that
+ * preflight) leaves the approval unconsumed and creates no run. A duplicate submission
  * returns the run created by the first caller and never starts a second executor.
  */
-export function submitWorkflowRun(
+export async function submitWorkflowRun(
   approvalId: string,
-  options: { paths?: MoldeskPaths; planId?: string; workspaceRoot?: string } = {},
-): SubmittedWorkflowRun {
+  options: { paths?: MoldeskPaths; planId?: string; workspaceRoot?: string; catalog?: WorkflowOperationCatalog; signal?: AbortSignal } = {},
+): Promise<SubmittedWorkflowRun> {
   const paths = options.paths ?? getMoldeskPaths();
   const store = WorkflowStore.open(paths);
   try {
@@ -547,12 +562,18 @@ export function submitWorkflowRun(
     }
     // Shape-2: contract/preset/implementation drift and handler availability are refused before the
     // approval is consumed or anything is staged.
-    if (planRecord.plan.schemaVersion === 2) {
-      verifyWorkflowPlanBindings(planRecord.plan);
+    if (isNativeWorkflowPlan(planRecord.plan)) {
+      verifyWorkflowPlanBindings(planRecord.plan, options.catalog);
       for (const step of planRecord.plan.steps) {
-        if (step.contract.kind === "tool") getToolHandler(step.contract.execution.handler);
+        if (step.contract.kind === "tool" && planRecord.plan.schemaVersion === 2) getToolHandler(step.contract.execution.handler);
       }
+      // Shape-3: the dependencies recorded in the plan must still resolve to the same identity.
+      // A missing or changed dependency leaves the one-use approval unconsumed.
+      await verifyPlanToolDependencies(planRecord.plan, { paths, catalog: options.catalog, signal: options.signal });
     }
+    // Cancellation observed after the async preflight and before anything is staged or claimed:
+    // the approval stays unconsumed and no run directory or record exists.
+    throwIfSubmissionCancelled(options.signal);
     for (const requirement of planRecord.plan.requirements) {
       if (requirement.model) verifyModelRequirement(requirement.model, paths);
     }
@@ -560,7 +581,7 @@ export function submitWorkflowRun(
     const runId = createRunId();
     const runDir = workflowRunDirectory(paths, runId);
     try {
-      if (planRecord.plan.schemaVersion === 2) {
+      if (isNativeWorkflowPlan(planRecord.plan)) {
         stageNativeRunDirectory(runDir, { source: planRecord.source, plan: planRecord.plan }, options.workspaceRoot);
       } else {
         stageRunDirectory(runDir, { source: planRecord.source, plan: planRecord.plan }, options.workspaceRoot);
@@ -652,7 +673,7 @@ export async function executeWorkflowRun(
     }
 
     const runDir = workflowRunDirectory(paths, runId);
-    if (planRecord.plan.schemaVersion === 2) {
+    if (isNativeWorkflowPlan(planRecord.plan)) {
       const outcome = await runNativePlan({
         store,
         paths,
@@ -770,13 +791,15 @@ export async function executeWorkflowRun(
               let sourceFile = source;
               if (cacheHandler?.rematerializeCacheHit) {
                 // Re-materialize so a report's provenance names this run's verified input.
-                sourceFile = cacheHandler.rematerializeCacheHit({
+                sourceFile = await cacheHandler.rematerializeCacheHit({
                   stepId: step.id,
                   output: file.output,
                   cachedPath: source,
                   inputs: Object.fromEntries(Object.keys(bindings).map((port) => [port, { path: inputPath(bindings, port, runDir), sha256: bindings[port]!.sha256 }])),
                   attemptDir,
                   extension: extensionFor(file.format),
+                  runRoot: runDir,
+                  signal: controller.signal,
                 });
               }
               const output = await stageFile(
@@ -1020,16 +1043,16 @@ export interface StartedWorkflowRun {
  * returns the run ID immediately. Failures are recorded durably by the executor; the rejection
  * is routed to `onError` (default: stderr) so it is never unhandled.
  */
-export function startWorkflowRun(
+export async function startWorkflowRun(
   approvalId: string,
   options: WorkflowExecutionOptions & {
     onError?: (error: unknown, runId: string) => void;
     planId?: string;
     workspaceRoot?: string;
   } = {},
-): StartedWorkflowRun {
+): Promise<StartedWorkflowRun> {
   const { onError, planId, workspaceRoot, ...execution } = options;
-  const submitted = submitWorkflowRun(approvalId, { paths: execution.paths, planId, workspaceRoot });
+  const submitted = await submitWorkflowRun(approvalId, { paths: execution.paths, planId, workspaceRoot, catalog: execution.catalog, signal: execution.signal });
   let settled: Promise<void> = Promise.resolve();
   if (!submitted.duplicate) {
     settled = executeWorkflowRun(submitted.runId, execution).then(

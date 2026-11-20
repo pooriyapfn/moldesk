@@ -17,6 +17,8 @@ import { listAvailableModels } from "@moldesk/registry";
 import { MoldeskError } from "../errors.js";
 import { operationContractFingerprint } from "../operations/fingerprint.js";
 import { createOperationRegistry, type OperationRegistry } from "../operations/registry.js";
+import type { ToolRegistry } from "../operations/tool-registry.js";
+import { getDefaultToolRegistry } from "../operations/tools/catalog.js";
 import { canonicalSha256 } from "./canonical.js";
 import {
   WORKFLOW_API_VERSION_V1ALPHA1,
@@ -187,11 +189,18 @@ export interface WorkflowOperationCatalog {
   resolve(uses: string, apiVersion?: WorkflowApiVersion): WorkflowResolvedOperation | undefined;
   readonly registry: OperationRegistry;
   readonly adapters: Readonly<Record<string, ModelAdapterDefinition>>;
+  /** Executable tool definitions backing every runnable tool entry. Absent for metadata-only catalogs. */
+  readonly tools?: ToolRegistry;
 }
 
 export interface CreateWorkflowOperationCatalogOptions {
   registry: OperationRegistry;
   adapters: Readonly<Record<string, ModelAdapterDefinition>>;
+  /**
+   * Authoritative executable tools. When supplied, every tool must match the shared registry's
+   * contract exactly, and every non-legacy tool is advertised for `v1alpha2`.
+   */
+  tools?: ToolRegistry;
 }
 
 const LEGACY_IDS = Object.keys(WORKFLOW_OPERATIONS);
@@ -306,7 +315,15 @@ function presetEntry(
  * back to global contracts or adapters, and no adapter hook is invoked.
  */
 export function createWorkflowOperationCatalog(options: CreateWorkflowOperationCatalogOptions): WorkflowOperationCatalog {
-  const { registry, adapters } = options;
+  const { registry, adapters, tools } = options;
+  if (tools) {
+    for (const definition of tools.list()) {
+      const shared = registry.get(definition.contract.id);
+      if (!shared || canonicalSha256(shared) !== canonicalSha256(definition.contract)) {
+        bad(`tool "${definition.contract.id}" is missing from, or disagrees with, the shared operation registry.`);
+      }
+    }
+  }
   const entries: WorkflowResolvedOperation[] = [];
   const seen = new Set<string>();
   const push = (entry: WorkflowResolvedOperation): void => {
@@ -322,6 +339,7 @@ export function createWorkflowOperationCatalog(options: CreateWorkflowOperationC
     } else {
       const contract = registry.get(uses);
       if (contract?.kind === "tool") {
+        if (tools && !tools.get(uses)) bad(`tool "${uses}" has no executable definition.`);
         entry = {
           uses,
           summary: contract.summary,
@@ -348,14 +366,14 @@ export function createWorkflowOperationCatalog(options: CreateWorkflowOperationC
   const legacy = new Set(LEGACY_IDS);
   const native = registry
     .list()
-    .filter((contract): contract is OperationContract & { kind: "model" } => contract.kind === "model" && !legacy.has(contract.id))
+    .filter((contract) => !legacy.has(contract.id) && (contract.kind === "model" || (tools !== undefined && tools.get(contract.id) !== undefined)))
     .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   for (const contract of native) {
     push({
       uses: contract.id,
       summary: contract.summary,
       apiVersions: [WORKFLOW_API_VERSION_V1ALPHA2],
-      mode: "native-model",
+      mode: contract.kind === "tool" ? "tool" : "native-model",
       contract,
       operationContractFingerprint: operationContractFingerprint(contract),
       ports: { [WORKFLOW_API_VERSION_V1ALPHA2]: contractPorts(contract) },
@@ -372,6 +390,7 @@ export function createWorkflowOperationCatalog(options: CreateWorkflowOperationC
     },
     registry,
     adapters,
+    ...(tools ? { tools } : {}),
   });
 }
 
@@ -380,11 +399,13 @@ let defaultCatalog: WorkflowOperationCatalog | undefined;
 /** Catalog over the bundled contracts and adapters, built once. */
 export function defaultWorkflowOperationCatalog(): WorkflowOperationCatalog {
   if (!defaultCatalog) {
+    const tools = getDefaultToolRegistry();
     const registry = createOperationRegistry({
       manifests: operationContractCatalogManifests(),
       adapters: adapterCatalog,
+      tools: tools.contracts(),
     });
-    defaultCatalog = createWorkflowOperationCatalog({ registry, adapters: adapterCatalog });
+    defaultCatalog = createWorkflowOperationCatalog({ registry, adapters: adapterCatalog, tools });
   }
   return defaultCatalog;
 }

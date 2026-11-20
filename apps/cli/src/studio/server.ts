@@ -317,8 +317,29 @@ function isPreviewableStructure(artifact: { type: string; format: string; valueD
   return artifact.valueDescriptor?.kind === "file" && artifact.valueDescriptor.semantic === "structure" && STRUCTURE_EXTENSIONS.has(artifact.format);
 }
 
-function contentTypeFor(artifact: { type: string; format: string }): string {
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/** A `.png` artifact is served as an image only when its bytes really start with the PNG signature. */
+function isPng(artifact: { format: string; path?: string }): boolean {
+  if (bareFormat(artifact.format) !== "png") return false;
+  if (artifact.path === undefined) return true;
+  try {
+    const fd = fs.openSync(artifact.path, "r");
+    try {
+      const head = Buffer.alloc(8);
+      fs.readSync(fd, head, 0, 8, 0);
+      return head.equals(PNG_SIGNATURE);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+function contentTypeFor(artifact: { type: string; format: string; path?: string }): string {
   if (artifact.type === "json" || bareFormat(artifact.format) === "json") return "application/json; charset=utf-8";
+  if (isPng(artifact)) return "image/png";
   return "text/plain; charset=utf-8";
 }
 
@@ -503,9 +524,9 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
         }
         const controller = new AbortController();
         runControllers.add(controller);
-        let started: ReturnType<typeof startWorkflowRun>;
+        let started: Awaited<ReturnType<typeof startWorkflowRun>>;
         try {
-          started = startWorkflowRun(body.approvalId, {
+          started = await startWorkflowRun(body.approvalId, {
             ...options.execution,
             paths,
             signal: controller.signal,
@@ -703,7 +724,8 @@ export async function startStudioServer(options: StudioServerOptions): Promise<S
         res.writeHead(200, {
           "content-type": contentTypeFor(artifact),
           "content-length": stat.size,
-          "content-disposition": `attachment; filename="${filename}"`,
+          // Only a verified PNG may be shown inline (as an image); everything else, including HTML, is a download.
+          "content-disposition": isPng(artifact) && url.searchParams.get("inline") === "1" ? "inline" : `attachment; filename="${filename}"`,
           "cache-control": "no-store",
           "x-content-type-options": "nosniff",
         });

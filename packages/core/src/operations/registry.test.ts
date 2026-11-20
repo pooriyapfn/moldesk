@@ -19,10 +19,11 @@ const codeOf = (fn: () => unknown): string => {
 };
 
 describe("default operation catalog", () => {
-  it("has nine sorted contracts with correct discriminants", () => {
+  it("has 28 sorted contracts (7 models, 21 tools) with correct discriminants", () => {
     const catalog = operationContractCatalog();
-    expect(catalog.map((c) => c.id)).toEqual([
-      "moldesk/import-structure@1",
+    const ids = catalog.map((c) => c.id);
+    expect(ids).toEqual([...ids].sort());
+    expect(ids.filter((id) => id.startsWith("moldesk/model/"))).toEqual([
       "moldesk/model/bindcraft2@1",
       "moldesk/model/boltz@1",
       "moldesk/model/diffdock@1",
@@ -30,10 +31,12 @@ describe("default operation catalog", () => {
       "moldesk/model/opendde@1",
       "moldesk/model/proteinmpnn@1",
       "moldesk/model/rfd4-proteina@1",
-      "moldesk/structure-analysis@1",
     ]);
+    expect(ids.filter((id) => !id.startsWith("moldesk/model/"))).toHaveLength(21);
+    expect(ids).toContain("moldesk/import-structure@1");
+    expect(ids).toContain("moldesk/structure-analysis@1");
     expect(catalog.filter((c) => c.kind === "model")).toHaveLength(7);
-    expect(catalog.filter((c) => c.kind === "tool")).toHaveLength(2);
+    expect(catalog.filter((c) => c.kind === "tool")).toHaveLength(21);
     expect(operationContractCatalog()).toBe(catalog);
     expect(Object.isFrozen(catalog)).toBe(true);
   });
@@ -61,7 +64,7 @@ describe("createOperationRegistry", () => {
   });
 
   it("distinguishes omitted tools from an explicit empty list and isolates registries", () => {
-    expect(createOperationRegistry(real()).list()).toHaveLength(9);
+    expect(createOperationRegistry(real()).list()).toHaveLength(28);
     expect(createOperationRegistry({ ...real(), tools: [] }).list()).toHaveLength(7);
     const a = createOperationRegistry(real());
     const b = createOperationRegistry(real());
@@ -138,7 +141,8 @@ describe("compatibility with the legacy workflow catalog", () => {
 
   it("leaves the three workflow operations untouched and rejects native model ids", () => {
     expect(WORKFLOW_OPERATION_IDS).toEqual(["moldesk/import-structure@1", "moldesk/structure-analysis@1", "moldesk/boltz@1"]);
-    expect(workflowOperationCatalog()).toHaveLength(10);
+    // three legacy entries, the 19 non-legacy registered tools, and the seven native model contracts
+    expect(workflowOperationCatalog()).toHaveLength(3 + 19 + 7);
     expect(WORKFLOW_OPERATIONS["moldesk/boltz@1"].inputs[0]).toMatchObject({ name: "sequence", type: "protein_sequence" });
     const doc = fs.readFileSync(new URL("../../../../examples/workflows/boltz-analysis.yaml", import.meta.url), "utf8");
     expect(parseWorkflowDocument(doc).valid).toBe(true);

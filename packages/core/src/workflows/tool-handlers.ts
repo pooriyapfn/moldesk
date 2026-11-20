@@ -1,14 +1,17 @@
 /**
- * Closed table of the CPU workflow tools, keyed by the shared contract's `execution.handler`.
- * A handler key is only ever looked up here: it is never an import path, module name, shell command
- * or evaluated code. This is a dispatch adapter for the two existing tools, not a plugin mechanism.
+ * Compatibility facade for historical (shape-1 and shape-2) plans. Each historical handler key is
+ * derived from the registered tool definition and executed through the generic `runToolOperation`
+ * runner, so there is no independently authored implementation of any tool. A handler key is only
+ * ever looked up against the closed set of historical contracts: it is never an import path, module
+ * name, shell command or evaluated code, and newer tools never appear here.
  */
 import fs from "node:fs";
 import path from "node:path";
-import { analyzeStructureFile } from "../analysis/analyze.js";
-import { parseStructure } from "../analysis/molstar-model.js";
-import { readStructureInput } from "../analysis/structure-input.js";
-import { atomicWrite, workflowError } from "./managed-files.js";
+import { MoldeskError } from "../errors.js";
+import { BUILTIN_TOOL_OPERATION_CONTRACTS } from "../operations/builtins.js";
+import { runToolOperation, TOOL_MAX_TIMEOUT_MS, type ToolOperationInput } from "../operations/run-tool.js";
+import { getDefaultToolRegistry } from "../operations/tools/catalog.js";
+import { workflowError } from "./managed-files.js";
 
 /** A verified managed input handed to a handler. */
 export interface ToolHandlerInput {
@@ -22,6 +25,8 @@ export interface ToolHandlerRequest {
   inputs: Readonly<Record<string, ToolHandlerInput>>;
   attemptDir: string;
   signal: AbortSignal;
+  /** The run directory that confines the inputs and the attempt; defaults to the attempt directory. */
+  runRoot?: string;
 }
 
 /** One produced file. Handlers return exactly one file per declared output. */
@@ -41,6 +46,8 @@ export interface ToolCacheRematerializeRequest {
   inputs: Readonly<Record<string, ToolHandlerInput>>;
   attemptDir: string;
   extension: string;
+  runRoot?: string;
+  signal?: AbortSignal;
 }
 
 export interface ToolHandler {
@@ -49,7 +56,7 @@ export interface ToolHandler {
    * Returns the file to stage for a verified cache hit. Omitted handlers stage the cached bytes
    * unchanged (and the executor requires them to hash identically).
    */
-  rematerializeCacheHit?(request: ToolCacheRematerializeRequest): string;
+  rematerializeCacheHit?(request: ToolCacheRematerializeRequest): Promise<string>;
 }
 
 function cancelled(): Error {
@@ -60,90 +67,123 @@ function cancelled(): Error {
   );
 }
 
-function required(request: ToolHandlerRequest, port: string): ToolHandlerInput {
-  const input = request.inputs[port];
-  if (!input) {
-    throw workflowError("WORKFLOW_MISSING_OUTPUT", `Operation input "${port}" was not resolved.`, "Fix the workflow bindings and plan again.");
+const LEGACY_FORMATS: Readonly<Record<string, string>> = Object.freeze({ ".pdb": "pdb", ".cif": "mmcif", ".json": "json" });
+
+/** Maps a generic-runner failure back to the historical workflow error codes. */
+function translate(error: unknown, stepId: string): unknown {
+  if (!(error instanceof MoldeskError)) return error;
+  const cause = typeof error.details?.["causeCode"] === "string" ? error.details["causeCode"] : undefined;
+  if (error.code === "TOOL_CANCELLED") return cancelled();
+  if (error.code === "TOOL_INPUT_CHANGED" || error.code === "INVALID_TOOL_INPUT" || cause === "TOOL_INPUT_CHANGED") {
+    return workflowError(
+      "WORKFLOW_ARTIFACT_DAMAGED",
+      `Structure input hash changed for step "${stepId}".`,
+      "Start a new run from a fresh approval.",
+    );
   }
-  return input;
+  if (error.code === "STRUCTURE_NO_PROTEIN" || cause === "STRUCTURE_NO_PROTEIN") {
+    return workflowError(
+      "WORKFLOW_STRUCTURE_NO_PROTEIN",
+      `Structure for step "${stepId}" contains no protein chain.`,
+      "Import a PDB/mmCIF file with at least one protein chain.",
+    );
+  }
+  return error;
 }
 
-function extensionOfFormat(format: string): string {
-  return format === "mmcif" ? ".cif" : format === "pdb" ? ".pdb" : ".txt";
+function runnerInputs(request: { inputs: Readonly<Record<string, ToolHandlerInput>>; runRoot?: string }, stepId: string): Record<string, ToolOperationInput> {
+  const inputs: Record<string, ToolOperationInput> = {};
+  for (const [port, file] of Object.entries(request.inputs)) {
+    let sizeBytes: number;
+    try {
+      sizeBytes = fs.statSync(file.path).size;
+    } catch {
+      throw workflowError("WORKFLOW_ARTIFACT_DAMAGED", `Input "${port}" of step "${stepId}" is no longer readable.`, "Start a new run from a fresh approval.");
+    }
+    inputs[port] = { path: file.path, sha256: file.sha256, sizeBytes, root: request.runRoot ?? path.dirname(file.path) };
+  }
+  return inputs;
 }
 
-const importStructure: ToolHandler = {
-  async run(request) {
-    const file = required(request, "file");
-    const input = readStructureInput(file.path);
-    if (input.sha256 !== file.sha256) {
-      throw workflowError(
-        "WORKFLOW_ARTIFACT_DAMAGED",
-        `Structure input hash changed for step "${request.stepId}".`,
-        "Start a new run from a fresh approval.",
+function facadeFor(key: string): ToolHandler {
+  const definition = getDefaultToolRegistry().getByHandler(key);
+  if (!definition) {
+    throw workflowError("WORKFLOW_TOOL_HANDLER_UNSUPPORTED", `No tool handler is registered for ${JSON.stringify(key)}.`, "Use a supported workflow operation.");
+  }
+  const operationId = definition.contract.id;
+  const declared = definition.contract.outputs.map((output) => output.name);
+  const execute = async (
+    request: { stepId: string; inputs: Readonly<Record<string, ToolHandlerInput>>; attemptDir: string; runRoot?: string; signal?: AbortSignal },
+    cacheHit?: { outputs: Record<string, { path: string }[]> },
+  ) => {
+    try {
+      return await runToolOperation(
+        operationId,
+        runnerInputs(request, request.stepId),
+        {
+          workspace: { root: request.runRoot ?? request.attemptDir, directory: request.attemptDir },
+          // Historical handlers had no deadline of their own; the runner's maximum preserves that.
+          timeoutMs: TOOL_MAX_TIMEOUT_MS,
+          ...(request.signal ? { signal: request.signal } : {}),
+          ...(cacheHit ? { cacheHit } : {}),
+        },
+        { registry: getDefaultToolRegistry() },
       );
+    } catch (error) {
+      throw translate(error, request.stepId);
     }
-    const parsed = await parseStructure(input);
-    const hasProtein = parsed.chains.some((chain) => chain.residues.some((residue) => residue.kind === "protein"));
-    if (!hasProtein) {
-      throw workflowError(
-        "WORKFLOW_STRUCTURE_NO_PROTEIN",
-        `Structure for step "${request.stepId}" contains no protein chain.`,
-        "Import a PDB/mmCIF file with at least one protein chain.",
-      );
-    }
-    if (request.signal.aborted) throw cancelled();
-    return { structure: { path: file.path, extension: extensionOfFormat(input.format), legacyFormat: input.format } };
-  },
-};
-
-const structureAnalysis: ToolHandler = {
-  async run(request) {
-    const structure = required(request, "structure");
-    const envelope = await analyzeStructureFile(structure.path);
-    if (request.signal.aborted) throw cancelled();
-    fs.mkdirSync(request.attemptDir, { recursive: true });
-    const reportPath = path.join(request.attemptDir, "report.json");
-    atomicWrite(reportPath, `${JSON.stringify(envelope, null, 2)}\n`);
-    return { report: { path: reportPath, extension: ".json", legacyFormat: "json" } };
-  },
-  rematerializeCacheHit(request) {
-    // The cached report names the run that produced it; rewrite its provenance to this run's input.
-    const envelope = JSON.parse(fs.readFileSync(request.cachedPath, "utf8")) as {
-      input?: { path?: string; format?: string; sha256?: string };
+  };
+  const handler: ToolHandler = {
+    async run(request) {
+      const result = await execute(request);
+      const produced: Record<string, ToolHandlerOutput> = {};
+      for (const name of declared) {
+        const files = result.outputs[name] ?? [];
+        if (files.length !== 1) {
+          throw workflowError("WORKFLOW_MODEL_OUTPUT_INVALID", `Handler for "${request.stepId}" did not produce exactly one file for "${name}".`, "Repair the tool handler.");
+        }
+        const file = files[0]!;
+        const legacyFormat = LEGACY_FORMATS[file.format];
+        if (!legacyFormat) {
+          throw workflowError("WORKFLOW_MODEL_OUTPUT_INVALID", `Output "${name}" has extension "${file.format}", which has no historical storage format.`, "Repair the tool handler.");
+        }
+        produced[name] = { path: file.path, extension: file.format, legacyFormat };
+      }
+      return produced;
+    },
+  };
+  if (definition.materializeCacheHit) {
+    handler.rematerializeCacheHit = async (request) => {
+      const result = await execute({ ...request }, { outputs: { [request.output]: [{ path: request.cachedPath }] } });
+      const file = result.outputs[request.output]?.[0];
+      if (!file) throw workflowError("WORKFLOW_MISSING_OUTPUT", `Cache re-materialization produced no "${request.output}".`, "Recompute the step.");
+      return file.path;
     };
-    const current = request.inputs["structure"];
-    if (!current) {
-      throw workflowError("WORKFLOW_MISSING_OUTPUT", 'Operation input "structure" was not resolved.', "Fix the workflow bindings and plan again.");
-    }
-    envelope.input = { ...(envelope.input ?? {}), path: current.path };
-    const materialized = path.join(request.attemptDir, `${request.output}${request.extension}.materialized`);
-    fs.mkdirSync(path.dirname(materialized), { recursive: true });
-    atomicWrite(materialized, `${JSON.stringify(envelope, null, 2)}\n`);
-    return materialized;
-  },
-};
-
-const TOOL_HANDLERS: Readonly<Record<string, ToolHandler>> = Object.freeze(
-  Object.assign(Object.create(null) as Record<string, ToolHandler>, {
-    "import-structure": importStructure,
-    "structure-analysis": structureAnalysis,
-  }),
-);
-
-/** The registered handler keys, sorted. */
-export function toolHandlerKeys(): string[] {
-  return Object.keys(TOOL_HANDLERS).sort();
+  }
+  return handler;
 }
 
-/** Exact lookup in the closed table; anything else is rejected before a plan is claimed or run. */
+const HISTORICAL_KEYS: ReadonlySet<string> = new Set(BUILTIN_TOOL_OPERATION_CONTRACTS.map((contract) => contract.execution.handler));
+const FACADES = new Map<string, ToolHandler>();
+
+/** The historical handler keys, sorted. */
+export function toolHandlerKeys(): string[] {
+  return [...HISTORICAL_KEYS].sort();
+}
+
+/** Exact lookup among the historical keys; anything else is rejected before a plan is claimed or run. */
 export function getToolHandler(key: unknown): ToolHandler {
-  if (typeof key !== "string" || !Object.prototype.hasOwnProperty.call(TOOL_HANDLERS, key)) {
+  if (typeof key !== "string" || !HISTORICAL_KEYS.has(key)) {
     throw workflowError(
       "WORKFLOW_TOOL_HANDLER_UNSUPPORTED",
       `No tool handler is registered for ${JSON.stringify(key)}.`,
       "Use a supported workflow operation.",
     );
   }
-  return TOOL_HANDLERS[key]!;
+  let facade = FACADES.get(key);
+  if (!facade) {
+    facade = facadeFor(key);
+    FACADES.set(key, facade);
+  }
+  return facade;
 }

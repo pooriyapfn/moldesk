@@ -55,7 +55,7 @@ async function plannedAndApproved(): Promise<{ planId: string; approvalId: strin
 /** An approved run that has been submitted but not started, so tests control its lifecycle. */
 async function submittedRun(): Promise<string> {
   const { approvalId } = await plannedAndApproved();
-  return submitWorkflowRun(approvalId, { paths }).runId;
+  return (await submitWorkflowRun(approvalId, { paths })).runId;
 }
 
 async function waitTerminal(runId: string): Promise<any> {
@@ -377,7 +377,7 @@ describe("Studio with the contract-native language", () => {
       body: JSON.stringify({ source: nativeSource, inputs: { structure: "1CRN.pdb" } }),
     });
     expect(planned.valid).toBe(true);
-    expect(planned.plan.schemaVersion).toBe(2);
+    expect(planned.plan.schemaVersion).toBe(3);
 
     const { approval } = await approveWorkflowPlan(planned.plan.planId, { paths, confirm: () => true });
     const started = await json<{ runId: string }>("/api/runs", {
@@ -398,6 +398,58 @@ describe("Studio with the contract-native language", () => {
     const reportResponse = await call(`/api/runs/${started.runId}/artifacts/${encodeURIComponent(report.id)}`);
     expect(reportResponse.headers.get("content-type")).toContain("application/json");
   }, 30_000);
+});
+
+const BROWSER = [process.env["MOLDESK_CHROMIUM_PATH"], "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
+  .filter((c): c is string => typeof c === "string" && path.isAbsolute(c))
+  .find((c) => fs.existsSync(c));
+
+const pngSource = fs.readFileSync(fileURLToPath(new URL("../../../../examples/workflows/tool-structure-png.yaml", import.meta.url)), "utf8").replace('width: "1200"', 'width: "320"').replace('height: "900"', 'height: "240"');
+const metricSource = fs.readFileSync(fileURLToPath(new URL("../../../../examples/workflows/tool-analysis-metrics.yaml", import.meta.url)), "utf8");
+
+describe("Studio with registered tools (plan shape 3)", () => {
+  it("shows tool identity, effects and dependencies in the plan and serves metric reports", async () => {
+    const planned = await json<{ valid: boolean; plan: { planId: string; schemaVersion: number; steps: Array<{ id: string; tool?: { timeoutMs: number; effectiveParameters: Record<string, unknown>; identity: { effects: { network: string }; dependencies: unknown[] } } }> } }>("/api/plan", {
+      method: "POST",
+      body: JSON.stringify({ source: metricSource, inputs: { structure: "1CRN.pdb" } }),
+    });
+    expect(planned.valid).toBe(true);
+    expect(planned.plan.schemaVersion).toBe(3);
+    const inspect = planned.plan.steps.find((step) => step.id === "inspect")!;
+    expect(inspect.tool!.effectiveParameters).toMatchObject({ selector: "A:1-5", radius: 5 });
+    expect(inspect.tool!.identity.effects.network).toBe("none");
+    expect(inspect.tool!.timeoutMs).toBe(120000);
+
+    const { approval } = await approveWorkflowPlan(planned.plan.planId, { paths, confirm: () => true });
+    const started = await json<{ runId: string }>("/api/runs", { method: "POST", body: JSON.stringify({ approvalId: approval.approvalId, planId: planned.plan.planId }) });
+    const snapshot = await waitTerminal(started.runId);
+    expect(snapshot.runStatus, JSON.stringify(snapshot.error ?? snapshot.steps)).toBe("succeeded");
+    const radius = snapshot.artifacts.find((a: { id: string }) => a.id.includes(":radius.report"));
+    const response = await call(`/api/runs/${started.runId}/artifacts/${encodeURIComponent(radius.id)}`);
+    expect(response.headers.get("content-type")).toContain("application/json");
+    expect(response.headers.get("content-disposition")).toContain("attachment");
+    expect(JSON.parse(await response.text()).kind).toBe("moldesk.tool-report");
+  }, 60_000);
+
+  it.skipIf(BROWSER === undefined)("serves a rendered PNG as image/png with nosniff, inline only when asked", async () => {
+    const planned = await json<{ plan: { planId: string } }>("/api/plan", { method: "POST", body: JSON.stringify({ source: pngSource, inputs: { structure: "1CRN.pdb" } }) });
+    const { approval } = await approveWorkflowPlan(planned.plan.planId, { paths, confirm: () => true });
+    const started = await json<{ runId: string }>("/api/runs", { method: "POST", body: JSON.stringify({ approvalId: approval.approvalId, planId: planned.plan.planId }) });
+    const snapshot = await waitTerminal(started.runId);
+    expect(snapshot.runStatus, JSON.stringify(snapshot.error ?? snapshot.steps)).toBe("succeeded");
+    const image = snapshot.artifacts.find((a: { id: string }) => a.id.includes(":render.image"));
+    const download = await call(`/api/runs/${started.runId}/artifacts/${encodeURIComponent(image.id)}`);
+    expect(download.headers.get("content-type")).toBe("image/png");
+    expect(download.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(download.headers.get("content-disposition")).toContain("attachment");
+    const bytes = Buffer.from(await download.arrayBuffer());
+    expect(bytes.subarray(1, 4).toString("latin1")).toBe("PNG");
+    const inline = await call(`/api/runs/${started.runId}/artifacts/${encodeURIComponent(image.id)}?inline=1`);
+    expect(inline.headers.get("content-disposition")).toBe("inline");
+    expect(inline.headers.get("content-type")).toBe("image/png");
+    const noSession = await fetch(`${studio.url}/api/runs/${started.runId}/artifacts/${encodeURIComponent(image.id)}?inline=1`);
+    expect(noSession.status).toBe(403);
+  }, 120_000);
 });
 
 describe("Studio server hardening", () => {

@@ -21,7 +21,7 @@ import { ensureManagedDirectory } from "./managed-files.js";
 import { assertOperationDirectory, copyOperationArtifact, readOperationArtifact, verifyOperationArtifact } from "../operations/artifacts.js";
 import { getModelOperationContract } from "../operations/registry.js";
 import { runModelOperation, type RunModelOperationDeps } from "../operations/run-model.js";
-import type { WorkflowModelRequirement, WorkflowPlanStep, WorkflowPlanStepV2 } from "./compiler.js";
+import type { WorkflowModelRequirement, WorkflowPlanStep, WorkflowPlanStepV3 } from "./compiler.js";
 import type { WorkflowExecutionOptions, WorkflowStageInput } from "./execute.js";
 import { defaultWorkflowOperationCatalog, getWorkflowOperation, type WorkflowOperation, type WorkflowOperationCatalog } from "./operations.js";
 import type {
@@ -413,7 +413,7 @@ export interface NativeModelStepCompanion {
 }
 
 export interface ExecuteNativeModelStepRequest {
-  step: WorkflowPlanStepV2;
+  step: WorkflowPlanStepV3;
   requirement: WorkflowModelRequirement;
   runDir: string;
   attemptDir: string;

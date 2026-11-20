@@ -3,7 +3,7 @@ import { adapterCatalog, validateAdapterCatalog } from "@moldesk/adapters";
 import { listAvailableModels } from "@moldesk/registry";
 import type { ModelManifestV1 } from "@moldesk/registry";
 import { MoldeskError } from "../errors.js";
-import { BUILTIN_TOOL_OPERATION_CONTRACTS } from "./builtins.js";
+import { getDefaultToolRegistry } from "./tools/catalog.js";
 import { compareStrings, isolate } from "./data.js";
 import { createModelOperationContract } from "./model-contracts.js";
 import { validateOperationContract } from "./validation.js";
@@ -49,7 +49,7 @@ export function createOperationRegistry(options: CreateOperationRegistryOptions)
   for (const name of Object.keys(options.adapters).sort(compareStrings)) {
     contracts.push(createModelOperationContract(manifestsByName.get(name)!, options.adapters[name]!));
   }
-  for (const tool of options.tools ?? BUILTIN_TOOL_OPERATION_CONTRACTS) {
+  for (const tool of options.tools ?? getDefaultToolRegistry().contracts()) {
     const errors = validateOperationContract(tool);
     if (errors.length === 0 && (tool as { kind: unknown }).kind !== "tool") errors.push("Tool contract kind must be \"tool\".");
     if (errors.length > 0) invalid("Invalid tool operation contract", errors);

@@ -335,6 +335,18 @@ function renderInspector() {
   add("outputs", step.outputs.map((output) => output.type !== undefined
     ? output.name + ": " + output.type
     : output.name + ": " + output.value.semantic + (output.value.formats ? " " + output.value.formats.join("|") : "") + " × " + output.minItems + ".." + (output.maxItems === undefined ? "n" : output.maxItems)).join("; ") || "—");
+  if (step.tool) {
+    const tool = step.tool;
+    add("implementation", tool.identity.implementationVersion + " · definition " + tool.identity.definitionSha256.slice(0, 12) + "…");
+    add("effects", tool.identity.effects.network === "public-read"
+      ? "reads public data at execution (output bytes and hashes are not known before it runs)"
+      : "no network");
+    add("timeout", Math.round(tool.timeoutMs / 1000) + " s");
+    add("effective parameters", Object.entries(tool.effectiveParameters).map((entry) => entry[0] + "=" + String(entry[1])).join(" ") || "—");
+    add("dependencies", tool.identity.dependencies.length
+      ? tool.identity.dependencies.map((dep) => dep.id + " " + dep.version + " (" + dep.fingerprint.slice(0, 12) + "…)").join("; ")
+      : "none");
+  }
   if (step.parameters) {
     const supplied = Object.entries(step.parameters.supplied).map((entry) => entry[0] + "=" + entry[1]).join(" ");
     add("parameters", supplied || "—");
@@ -437,6 +449,14 @@ function renderRun(snapshot) {
       row.append(statusBadge(artifact.verified ? "verified" : "unverified"));
       const membership = artifact.outputName !== undefined ? " · " + artifact.outputName + "[" + artifact.outputIndex + "]" : "";
       row.append(text("span", artifact.id + " · " + artifact.type + membership + " · " + artifact.format, "mono"));
+      if (artifact.verified && String(artifact.format).replace(/^[.]/, "") === "png") {
+        const image = document.createElement("img");
+        image.src = "/api/runs/" + encodeURIComponent(snapshot.runId) + "/artifacts/" + encodeURIComponent(artifact.id) + "?inline=1&session=" + encodeURIComponent(SESSION);
+        image.alt = "Rendered structure image " + artifact.id;
+        image.style.maxWidth = "320px";
+        image.style.display = "block";
+        row.append(image);
+      }
       if (artifact.verified) {
         const link = document.createElement("a");
         link.href = "/api/runs/" + encodeURIComponent(snapshot.runId) + "/artifacts/" + encodeURIComponent(artifact.id) + "?session=" + encodeURIComponent(SESSION);

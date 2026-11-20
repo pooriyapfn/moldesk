@@ -1,6 +1,6 @@
 import { getMoldeskPaths, type MoldeskPaths } from "@moldesk/runtime";
 import { MoldeskError } from "../errors.js";
-import type { WorkflowPlan } from "./compiler.js";
+import { isNativeWorkflowPlan, type WorkflowNativePlan, type WorkflowPlan, type WorkflowPlanStepV3 } from "./compiler.js";
 import { WorkflowStore, type WorkflowApprovalRecord } from "./store.js";
 
 /** What a person reviews before a plan can run. */
@@ -28,6 +28,17 @@ export interface WorkflowApprovalSummary {
       deferred: string[];
     };
     installation?: { name: string; modelVersion: string; adapterVersion: string; installationId: string; environmentFingerprint: string };
+    /** Shape-3 tool steps: resolved integration, dependencies, effects, effective parameters and timeout. */
+    tool?: {
+      implementationVersion: string;
+      definitionSha256: string;
+      effects: { network: "none" | "public-read" };
+      effectiveParameters: Record<string, string | number | boolean>;
+      timeoutMs: number;
+      dependencies: Array<{ id: string; kind: string; version: string; fingerprint: string; files: Array<{ path: string; sha256: string; sizeBytes: number }> }>;
+      /** True for public-read tools: output bytes are obtained at execution, not approved here. */
+      outputsKnownBeforeExecution: boolean;
+    };
   }>;
   /** Full primary and companion file inventory with sizes and hashes. */
   files?: Array<{ stepId?: string; role: "primary" | "companion"; id: string; path: string; declaredSourcePath?: string; sizeBytes: number; sha256: string }>;
@@ -44,8 +55,13 @@ export interface ApproveWorkflowPlanOptions {
   confirm?: WorkflowApprovalConfirmer;
 }
 
+/** Pure summary of what a person reviews before approving `plan`. */
+export function summarizeWorkflowApproval(plan: WorkflowPlan): WorkflowApprovalSummary {
+  return summarize(plan);
+}
+
 function summarize(plan: WorkflowPlan): WorkflowApprovalSummary {
-  if (plan.schemaVersion === 2) return summarizeV2(plan);
+  if (isNativeWorkflowPlan(plan)) return summarizeV2(plan);
   const backends = [...new Set(plan.requirements.map((requirement) => requirement.backend))];
   return {
     planId: plan.planId,
@@ -62,7 +78,7 @@ function summarize(plan: WorkflowPlan): WorkflowApprovalSummary {
   };
 }
 
-function summarizeV2(plan: Extract<WorkflowPlan, { schemaVersion: 2 }>): WorkflowApprovalSummary {
+function summarizeV2(plan: WorkflowNativePlan): WorkflowApprovalSummary {
   const backends = [...new Set(plan.requirements.map((requirement) => requirement.backend))];
   const files: NonNullable<WorkflowApprovalSummary["files"]> = [];
   for (const [name, input] of Object.entries(plan.inputs)) {
@@ -95,7 +111,7 @@ function summarizeV2(plan: Extract<WorkflowPlan, { schemaVersion: 2 }>): Workflo
       sizeBytes: input.sizeBytes,
     })),
     steps: plan.steps.map((step) => ({ id: step.id, uses: step.uses, needs: step.needs })),
-    operations: plan.steps.map((step) => {
+    operations: (plan.steps as WorkflowPlanStepV3[]).map((step) => {
       const model = plan.requirements.find((requirement) => requirement.stepId === step.id)?.model;
       return {
         stepId: step.id,
@@ -115,6 +131,25 @@ function summarizeV2(plan: Extract<WorkflowPlan, { schemaVersion: 2 }>): Workflo
           staticValues: { ...step.parameters.staticValues },
           deferred: [...step.parameters.deferred],
         },
+        ...(step.tool
+          ? {
+              tool: {
+                implementationVersion: step.tool.identity.implementationVersion,
+                definitionSha256: step.tool.definitionSha256,
+                effects: { network: step.tool.identity.effects.network },
+                effectiveParameters: { ...step.tool.effectiveParameters },
+                timeoutMs: step.tool.timeoutMs,
+                dependencies: step.tool.identity.dependencies.map((dep) => ({
+                  id: dep.id,
+                  kind: dep.kind,
+                  version: dep.version,
+                  fingerprint: dep.fingerprint,
+                  files: dep.files.map((file) => ({ ...file })),
+                })),
+                outputsKnownBeforeExecution: step.tool.identity.effects.network === "none",
+              },
+            }
+          : {}),
         ...(model
           ? {
               installation: {

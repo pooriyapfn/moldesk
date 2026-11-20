@@ -226,6 +226,10 @@ importers:
         version: 3.2.7(@types/debug@4.1.13)(@types/node@20.19.43)(jiti@2.7.0)(lightningcss@1.32.0)(tsx@4.23.13)(yaml@2.9.0)
 
   packages/visualizer:
+    dependencies:
+      playwright-core:
+        specifier: 1.63.0
+        version: 1.63.0
     devDependencies:
       '@types/node':
         specifier: ^20.16.11
@@ -242,9 +246,6 @@ importers:
       molstar:
         specifier: 5.12.0
         version: 5.12.0(@types/react@18.3.31)(fp-ts@2.16.11)(react-dom@18.3.1(react@18.3.1))(react@18.3.1)
-      playwright-core:
-        specifier: 1.63.0
-        version: 1.63.0
       react:
         specifier: 18.3.1
         version: 18.3.1

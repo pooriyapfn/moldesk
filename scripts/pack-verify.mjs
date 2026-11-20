@@ -203,8 +203,8 @@ try {
     throw new Error("Installed moldesk workflow schema maps differ between invocations.");
   }
   const discovered = schemas.operations.map((operation) => operation.uses);
-  if (discovered.slice(0, 3).join() !== "moldesk/import-structure@1,moldesk/structure-analysis@1,moldesk/boltz@1" || discovered.length !== 10) {
-    throw new Error(`Installed workflow discovery is not three compatibility entries plus seven native ones: ${discovered.join()}`);
+  if (discovered.slice(0, 3).join() !== "moldesk/import-structure@1,moldesk/structure-analysis@1,moldesk/boltz@1" || discovered.length !== 3 + 19 + 7) {
+    throw new Error(`Installed workflow discovery is not three compatibility entries, 19 registered tools and seven native models: ${discovered.join()}`);
   }
   if (JSON.stringify(schemas).includes("function")) {
     // Serialized discovery is data only; a stringified function would show up here.
@@ -331,7 +331,17 @@ try {
     const catalog = core.operationContractCatalog();
     const ids = catalog.map((contract) => contract.id);
     const expectedModels = ${JSON.stringify(expected)}.map((name) => "moldesk/model/" + name + "@1");
-    if (new Set(ids).size !== 9 || ids.length !== 9) fail("Expected nine unique contracts, got " + ids.join(","));
+    if (new Set(ids).size !== 28 || ids.length !== 28) fail("Expected 28 unique contracts (7 models, 21 tools), got " + ids.join(","));
+    const registry = core.getDefaultToolRegistry();
+    if (registry.list().length !== 21) fail("Expected 21 registered tools, got " + registry.list().length);
+    for (const name of ["runToolOperation", "runLocalTool", "createToolRegistry", "defineTool", "createToolDependencyResolver", "exportStructurePng", "computeStructureMetric", "serializeToolReport", "validateToolReport", "isNativeWorkflowPlan"]) {
+      if (typeof core[name] !== "function") fail("@moldesk/core is missing export " + name);
+    }
+    for (const definition of registry.list()) {
+      if (typeof definition.execute !== "function") fail(definition.contract.id + " has no executor");
+      const described = registry.describe(definition.contract.id);
+      if (JSON.stringify(JSON.parse(JSON.stringify(described))) !== JSON.stringify(described)) fail(definition.contract.id + " description is not plain data (callbacks must not serialize)");
+    }
     for (const id of [...expectedModels, "moldesk/import-structure@1", "moldesk/structure-analysis@1"]) {
       if (!ids.includes(id)) fail("Missing operation contract " + id);
     }
@@ -363,7 +373,9 @@ try {
     const discovered = core.workflowOperationCatalog().map((operation) => operation.uses);
     if (discovered.slice(0, 3).join() !== "moldesk/import-structure@1,moldesk/structure-analysis@1,moldesk/boltz@1") fail("Legacy workflow compatibility entries changed: " + discovered.join());
     const native = discovered.slice(3);
-    if (native.length !== 7 || native.some((id) => !id.startsWith("moldesk/model/")) || native.join() !== [...native].sort().join()) fail("Native workflow entries changed: " + native.join());
+    const models = native.filter((id) => id.startsWith("moldesk/model/"));
+    const tools = native.filter((id) => !id.startsWith("moldesk/model/"));
+    if (models.length !== 7 || tools.length !== 19 || native.join() !== [...native].sort().join()) fail("Native workflow entries changed: " + native.join());
     if (core.WORKFLOW_API_VERSIONS.join() !== "moldesk.ai/v1alpha1,moldesk.ai/v1alpha2") fail("Workflow API versions changed");
     for (const version of core.WORKFLOW_API_VERSIONS) {
       const schema = core.workflowJsonSchema({ apiVersion: version });
@@ -486,10 +498,99 @@ try {
     throw new Error(`Installed generic runner smoke check failed: ${runnerOutput}`);
   }
 
+  // ---- Registered tools, plan shape 3 and the PNG renderer package, all from the unrelated cwd ----
+  const toolCatalog = run(["tools", "list", "--json"]);
+  if (toolCatalog.kind !== "moldesk.tool-catalog" || toolCatalog.tools.length !== 21) {
+    throw new Error(`Installed moldesk tools list did not return 21 tools: ${JSON.stringify(toolCatalog).slice(0, 300)}`);
+  }
+  if (JSON.stringify(toolCatalog).includes("function")) throw new Error("Installed tool discovery contains executable content.");
+  const described = run(["tools", "describe", "moldesk/structure-png@1", "--json"]);
+  if (described.dependencies.join() !== "chromium,viewer-bundle" || described.effects.network !== "none") {
+    throw new Error(`Installed tool description is wrong: ${JSON.stringify(described.dependencies)}`);
+  }
+
+  // A pure metric tool and the FASTA pair execute from installed package code; their output validates.
+  const metricRun = run(["tools", "run", "moldesk/metric-radius-of-gyration@1", "--input", `structure=${structure}`, "--json"]);
+  if (metricRun.kind !== "moldesk.tool-run" || metricRun.result.outputs.report.length !== 1) {
+    throw new Error(`Installed tools run (metric) failed: ${JSON.stringify(metricRun).slice(0, 300)}`);
+  }
+  const metricReport = JSON.parse(fs.readFileSync(metricRun.result.outputs.report[0].path, "utf8"));
+  if (metricReport.kind !== "moldesk.tool-report" || metricReport.data.metric !== "radius-of-gyration") {
+    throw new Error("Installed metric report is not a valid moldesk.tool-report.");
+  }
+  const fastaRun = run(["tools", "run", "moldesk/extract-fasta@1", "--input", `structure=${structure}`, "--json"]);
+  const fastaFile = fastaRun.result.outputs.sequences[0].path;
+  const fastaCheck = run(["tools", "run", "moldesk/validate-fasta@1", "--input", `sequences=${fastaFile}`, "--json"]);
+  if (JSON.parse(fs.readFileSync(fastaCheck.result.outputs.report[0].path, "utf8")).data.valid !== true) {
+    throw new Error("Installed FASTA extraction then validation did not produce a valid report.");
+  }
+
+  // Plan shape 3 plans, stores and reports for a registered tool through the installed package.
+  const metricWorkflow = path.join(unrelatedCwd, "verify-tool-workflow.yaml");
+  fs.writeFileSync(
+    metricWorkflow,
+    [
+      "apiVersion: moldesk.ai/v1alpha2",
+      "kind: Workflow",
+      "metadata:",
+      "  name: pack-verify-tool",
+      "  version: 0.1.0",
+      "spec:",
+      "  inputs:",
+      "    structure:",
+      "      value:",
+      "        kind: file",
+      "        semantic: structure",
+      "        formats: [.pdb]",
+      "  execution:",
+      "    backend: local",
+      "    cache: false",
+      "    max_parallel: 1",
+      "  steps:",
+      "    - id: radius",
+      "      uses: moldesk/metric-radius-of-gyration@1",
+      "      with:",
+      "        structure: ${inputs.structure}",
+      "",
+    ].join("\n"),
+  );
+  const toolPlan = run(["workflow", "plan", metricWorkflow, "--input", `structure=${structure}`, "--json"]);
+  if (toolPlan.status !== "ok" || toolPlan.schemaVersion !== 3 || !toolPlan.steps[0]?.tool?.identity?.definitionSha256) {
+    throw new Error(`Installed tool workflow did not plan as shape 3: ${JSON.stringify(toolPlan).slice(0, 400)}`);
+  }
+
+  // PNG: renderer assets and the runtime driver are packaged, and a missing browser is a structured
+  // dependency error (never MODULE_NOT_FOUND or a download). Real rendering is checked by png-smoke.
+  for (const asset of ["png.js"]) {
+    if (!fs.existsSync(path.join(installedVisualizer, "dist", "assets", asset))) throw new Error(`Installed @moldesk/visualizer is missing dist/assets/${asset}.`);
+  }
+  const installedBundle = JSON.parse(fs.readFileSync(path.join(installedVisualizer, "dist", "assets", "bundle.json"), "utf8"));
+  if (!/^[0-9a-f]{64}$/.test(installedBundle.renderer?.["png.js"] ?? "")) throw new Error("bundle.json does not record the PNG renderer digest.");
+  const { createRequire } = await import("node:module");
+  const resolvedDriver = createRequire(path.join(installedVisualizer, "package.json")).resolve("playwright-core");
+  if (!resolvedDriver.includes("playwright-core")) throw new Error("playwright-core does not resolve from the installed visualizer package.");
+  const noBrowser = JSON.parse(
+    (() => {
+      try {
+        return execFileSync(cliBin, ["export", "png", structure, "--output", path.join(unrelatedCwd, "x.png"), "--json"], {
+          cwd: unrelatedCwd,
+          env: { ...env, MOLDESK_CHROMIUM_PATH: path.join(tmp, "no-such-browser") },
+          encoding: "utf-8",
+        });
+      } catch (error) {
+        return error.stdout?.toString() ?? "{}";
+      }
+    })(),
+  );
+  if (noBrowser.code !== "TOOL_DEPENDENCY_MISSING" || fs.existsSync(path.join(unrelatedCwd, "x.png"))) {
+    throw new Error(`Missing browser was not a structured dependency error: ${JSON.stringify(noBrowser)}`);
+  }
+
   console.log(`Installed package manifests OK: ${manifests.join(", ")}`);
   console.log("Installed moldesk view generated a self-contained report from an unrelated cwd.");
   console.log("Installed moldesk CLI works from an unrelated cwd.");
-  console.log("Installed shared operation contracts: 9 contracts (7 models, 2 tools).");
+  console.log("Installed shared operation contracts: 28 contracts (7 models, 21 tools).");
+  console.log("Installed tools: discovery, pure metric and FASTA execution, plan shape 3 and the PNG dependency path verified.");
   console.log("Installed generic native runner verified a synthetic model with two outputs and an absent optional collection.");
   console.log("pack:verify passed");
 } finally {

@@ -15,6 +15,7 @@ import {
   type UpdateResult,
   type ViewerBundle,
 } from "@moldesk/visualizer";
+import type { ConfidenceDiscovery } from "./analysis/confidence.js";
 import { buildSceneComponents, type ViewSpec } from "./analysis/scene.js";
 import { MoldeskError } from "./errors.js";
 
@@ -25,6 +26,8 @@ export interface StandaloneReportOptions {
   env?: NodeJS.ProcessEnv;
   /** Highlights and/or coloring; adds scene components to the report. */
   view?: ViewSpec;
+  /** Omitted = legacy-auto. Workflow tools always pass `declared-only`. */
+  confidenceDiscovery?: ConfidenceDiscovery;
   /** Test seam; defaults to the installed viewer bundle. */
   bundle?: ViewerBundle;
 }
@@ -113,7 +116,7 @@ export async function createStandaloneReport(
   preflight(bytes.toString("utf8"), format, path.basename(file));
   throwIfAborted(options.signal);
 
-  const components = options.view ? await buildSceneComponents(file, options.view) : undefined;
+  const components = options.view ? await buildSceneComponents(file, options.view, "structure-1", options.confidenceDiscovery ? { confidenceDiscovery: options.confidenceDiscovery } : {}) : undefined;
   throwIfAborted(options.signal);
 
   const id = randomUUID();

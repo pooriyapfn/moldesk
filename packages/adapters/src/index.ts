@@ -199,7 +199,11 @@ export type {
   OperationPlatformDefaults,
   OperationPolicies,
   OperationValueDescriptor,
+  ToolDependencyRequirement,
   ToolOperationContract,
+  ToolOperationEffects,
+  ToolOperationRequirements,
+  ToolParameterRule,
 } from "./operation-contract.js";
 export { MODEL_PRESET_ID_PATTERN, validateModelOperationRuntime } from "./operation-runtime.js";
 export type {

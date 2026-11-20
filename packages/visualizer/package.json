@@ -37,13 +37,15 @@
     "smoke": "node scripts/browser-smoke.mjs",
     "measure": "node scripts/measure.mjs"
   },
+  "dependencies": {
+    "playwright-core": "1.63.0"
+  },
   "devDependencies": {
     "@types/node": "^20.16.11",
     "@types/react": "18.3.31",
     "@types/react-dom": "18.3.7",
     "esbuild": "0.28.2",
     "molstar": "5.12.0",
-    "playwright-core": "1.63.0",
     "react": "18.3.1",
     "react-dom": "18.3.1",
     "typescript": "^5.6.3",

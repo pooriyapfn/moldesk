@@ -9,6 +9,7 @@ import { digest, sha256Text } from "../hash.js";
 import { listInstalledModels } from "../install-state.js";
 import type { OperationContract, OperationValueDescriptor } from "@moldesk/adapters";
 import { validateProvidedOperationParameters } from "../operations/parameters.js";
+import type { ToolIntegrationIdentity } from "../operations/tool-definition.js";
 import {
   WORKFLOW_OPERATIONS,
   defaultWorkflowOperationCatalog,
@@ -207,6 +208,30 @@ export interface WorkflowPlanV2 {
   diagnostics: WorkflowDiagnostic[];
 }
 
+export const WORKFLOW_PLAN_SCHEMA_VERSION_V3 = 3;
+
+/** Resolved integration facts for one tool step of a shape-3 plan. */
+export interface WorkflowToolStepMetadata {
+  identity: ToolIntegrationIdentity;
+  /** Serializable snapshot of the tool's report-data schema, for historical validation. */
+  reportDataSchema?: Record<string, unknown>;
+  /** Hash of contract + implementation version + report schema. */
+  definitionSha256: string;
+  effectiveParameters: Record<string, string | number | boolean>;
+  timeoutMs: number;
+}
+
+export interface WorkflowPlanStepV3 extends WorkflowPlanStepV2 {
+  /** Present on every tool step and absent on model steps. */
+  tool?: WorkflowToolStepMetadata;
+}
+
+/** Shape-3 plan: shape 2 plus resolved tool integration metadata. Used by new `v1alpha2` plans. */
+export interface WorkflowPlanV3 extends Omit<WorkflowPlanV2, "schemaVersion" | "steps"> {
+  schemaVersion: typeof WORKFLOW_PLAN_SCHEMA_VERSION_V3;
+  steps: WorkflowPlanStepV3[];
+}
+
 /** Shape-1 plan (legacy language). Its meaning never changes. */
 export interface WorkflowPlanV1 {
   schemaVersion: typeof WORKFLOW_PLAN_SCHEMA_VERSION;
@@ -227,7 +252,14 @@ export interface WorkflowPlanV1 {
 }
 
 /** A stored or freshly computed plan, discriminated by `schemaVersion`. */
-export type WorkflowPlan = WorkflowPlanV1 | WorkflowPlanV2;
+export type WorkflowPlan = WorkflowPlanV1 | WorkflowPlanV2 | WorkflowPlanV3;
+
+/** Contract-native plans (shapes 2 and 3) share one orchestration path. */
+export type WorkflowNativePlan = WorkflowPlanV2 | WorkflowPlanV3;
+
+export function isNativeWorkflowPlan(plan: WorkflowPlan): plan is WorkflowNativePlan {
+  return plan.schemaVersion === 2 || plan.schemaVersion === 3;
+}
 
 export interface PlanWorkflowOptions {
   /** External input values by declaration name. */
@@ -239,6 +271,10 @@ export interface PlanWorkflowOptions {
   paths?: MoldeskPaths;
   /** Injected operation catalog; defaults to the bundled one. */
   catalog?: WorkflowOperationCatalog;
+  /** Trusted per-dependency API options for tool dependency resolution (never workflow parameters). */
+  dependencyOptions?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+  /** Trusted tool timeout override in milliseconds (default 120000). */
+  toolTimeoutMs?: number;
   /** Manifests used to resolve installations; defaults to the bundled catalog. */
   manifests?: readonly ModelManifestV1[];
 }
@@ -818,14 +854,14 @@ function canonicalize(value: unknown): unknown {
 
 /**
  * Plans a workflow. Asynchronous because adapter validation and companion discovery are async;
- * callers must await it. `submitWorkflowRun`/`startWorkflowRun` stay synchronous and consume the
- * already-resolved plan.
+ * callers must await it. `submitWorkflowRun`/`startWorkflowRun` are asynchronous too (they verify the
+ * plan's recorded tool dependencies) and consume the already-resolved plan.
  */
 export async function planWorkflow(source: WorkflowSource, options: PlanWorkflowOptions = {}): Promise<WorkflowPlanResult> {
   const catalog = options.catalog ?? defaultWorkflowOperationCatalog();
   const compiled = validateWorkflow(source, { catalog });
   if (compiled.valid && compiled.workflowV2) {
-    const { planWorkflowV2 } = await import("./planning-v2.js");
+    const { planWorkflowV2 } = await import("./planning-native.js");
     return planWorkflowV2(
       source,
       compiled,
@@ -835,7 +871,7 @@ export async function planWorkflow(source: WorkflowSource, options: PlanWorkflow
         positions: (items) => withPositions(items, compiled.positionOf),
         sourceSha256,
       },
-      catalog.adapters,
+      catalog,
     );
   }
   if (!compiled.valid || !compiled.workflow) {

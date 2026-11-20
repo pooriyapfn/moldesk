@@ -188,3 +188,20 @@ Boltz: native job/FASTA input, five output groups, unresolved platform defaults.
   "companions": { "discovery": "none", "scope": "declared-only", "…": "…" }
 }
 ```
+
+## Tool contracts, requirements and effects
+
+Tool contracts (`kind: "tool"`) extend the shared shape additively; the two historical tools'
+fingerprints are unchanged. A tool contract may declare:
+
+- `requirements`: `{ installation: "none" }`, or `{ installation: "tool-dependencies", dependencies:
+  [{ id }] }` naming dependency resolvers (IDs only, never paths).
+- `effects`: `{ network: "none" | "public-read" }`. Public-read tools must disable workflow result
+  caching.
+- `parameterRules`: closed, serializable cross-parameter constraints (`nonempty`, `distinct`,
+  `exclusive-minimum`, `forbids-when`), evaluated by the shared validator before any dependency is
+  resolved.
+
+The full catalog is in [Tool catalog](tool-catalog.md) and the integration recipe in
+[Generic tool integrations](generic-tool-integrations.md). The default operation registry now holds 28
+contracts: seven native models and 21 tools.

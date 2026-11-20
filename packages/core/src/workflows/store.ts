@@ -8,7 +8,8 @@ import type { OperationValueDescriptor } from "@moldesk/adapters";
 import { getMoldeskPaths, type MoldeskPaths } from "@moldesk/runtime";
 import { MoldeskError } from "../errors.js";
 import { sha256Text } from "../hash.js";
-import { decodeWorkflowSource, type WorkflowPlan, type WorkflowSource } from "./compiler.js";
+import { canonicalSha256 } from "./canonical.js";
+import { decodeWorkflowSource, isNativeWorkflowPlan, validateWorkflow, type WorkflowPlan, type WorkflowSource } from "./compiler.js";
 import { parseStoredWorkflowPlan } from "./plan-compatibility.js";
 import type { WorkflowOperationCatalog } from "./operations.js";
 import { parseWorkflowDocument } from "./schema.js";
@@ -107,6 +108,24 @@ export interface WorkflowNativeAttemptOutputs {
   fingerprints?: Record<string, string>;
   /** Actual supplied and effective parameters of the child run, when it is a model step. */
   parameters?: { supplied: Record<string, string>; effective: Record<string, unknown> };
+  /** Shape-3 tool steps: actual execution provenance (additive, optional). */
+  tool?: WorkflowToolProvenance;
+}
+
+/** Execution provenance of a registered tool step, kept apart from child model run IDs. */
+export interface WorkflowToolProvenance {
+  schemaVersion: 1;
+  operationId: string;
+  identity: import("../operations/tool-definition.js").ToolIntegrationIdentity;
+  suppliedParameters: Record<string, string>;
+  effectiveParameters: Record<string, string | number | boolean>;
+  inputs: Record<string, { sha256: string; sizeBytes: number; format?: string }>;
+  logs: { stdout?: string; stderr?: string };
+  status: "succeeded";
+  startedAt: string;
+  finishedAt: string;
+  durationMs: number;
+  fromCache?: true;
 }
 
 export type WorkflowStoredOutputs = WorkflowAttemptOutputs | WorkflowNativeAttemptOutputs;
@@ -633,14 +652,24 @@ export class WorkflowStore {
     if (!parsed.valid || !parsed.document) {
       throw missing("WORKFLOW_INVALID", "Cannot persist an invalid workflow plan.", "Validate the workflow first.");
     }
-    if (plan.schemaVersion === 2 && plan.apiVersion !== parsed.document.apiVersion) {
+    if (isNativeWorkflowPlan(plan) && plan.apiVersion !== parsed.document.apiVersion) {
       throw missing("WORKFLOW_PLAN_SOURCE_MISMATCH", "The plan's API version does not match the workflow source.", "Plan the exact workflow bytes.");
     }
-    if (plan.schemaVersion === 2 && plan.execution.cache !== parsed.document.spec.execution.cache) {
+    if (isNativeWorkflowPlan(plan) && plan.execution.cache !== parsed.document.spec.execution.cache) {
       throw missing("WORKFLOW_PLAN_SOURCE_MISMATCH", "The plan's cache setting does not match the workflow source.", "Plan the exact workflow bytes.");
     }
     // Rejects an inconsistent shape-2 plan (snapshot/fingerprint/requirement/ID) before it is stored.
     parseStoredWorkflowPlan(JSON.stringify(plan));
+    if (isNativeWorkflowPlan(plan)) {
+      // The stored steps, dependencies, bindings and supplied parameters must be exactly what the source
+      // compiles to (metadata only; no dependency hook runs here), not merely carry a valid plan hash.
+      const compiled = validateWorkflow(text, this.catalog ? { catalog: this.catalog } : {});
+      const project = (steps: ReadonlyArray<{ id: string; uses: string; needs: string[]; bindings: unknown; parameters: { supplied: unknown } }>): string =>
+        canonicalSha256(steps.map((step) => ({ id: step.id, uses: step.uses, needs: step.needs, bindings: step.bindings, supplied: step.parameters.supplied })));
+      if (!compiled.valid || !compiled.stepsV2 || project(compiled.stepsV2) !== project(plan.steps) || canonicalSha256(compiled.edges) !== canonicalSha256(plan.edges)) {
+        throw missing("WORKFLOW_PLAN_SOURCE_MISMATCH", "The plan's steps do not match what the workflow source compiles to.", "Plan the exact workflow bytes.");
+      }
+    }
     this.db
       .prepare(
         `INSERT INTO plans (plan_id, schema_version, workflow_sha256, source_yaml, plan_json, cache_enabled, created_at)

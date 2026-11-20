@@ -170,6 +170,30 @@ const operationContract = object(
     policies,
   },
 );
+const toolParameterRule: Schema = {
+  anyOf: [
+    object({ kind: { const: "nonempty" }, parameter: string }),
+    object({ kind: { const: "distinct" }, parameters: { type: "array", items: string, minItems: 2, maxItems: 2 } }),
+    object({ kind: { const: "exclusive-minimum" }, parameter: string, value: number }),
+    object({ kind: { const: "forbids-when" }, parameter: string, equals: parameterValue, forbidden: { type: "array", items: string, minItems: 1 } }),
+  ],
+};
+const toolOperationContract = object(
+  {
+    ...Object.fromEntries(
+      Object.entries((operationContract as { properties: Record<string, Schema> }).properties).filter(([key]) => key !== "model"),
+    ),
+    kind: { const: "tool" },
+    execution: object({ backend: { const: "local" }, runner: { const: "core-tool" }, handler: string }),
+    requirements: {
+      anyOf: [
+        object({ installation: { const: "none" } }),
+        object({ installation: { const: "tool-dependencies" }, dependencies: { type: "array", minItems: 1, items: object({ id: string }) } }),
+      ],
+    },
+  },
+  { effects: object({ network: oneOf("none", "public-read") }), parameterRules: array(toolParameterRule) },
+);
 const modelResult = object(
   {
     name: string,
@@ -225,6 +249,30 @@ const modelResult = object(
   },
 );
 
+const toolArtifact = object({ id: string, path: string, sha256, sizeBytes: integer, format: string, relativePath: string });
+const toolRunResult = object(
+  {
+    operationId: string,
+    status: { const: "succeeded" },
+    identity: object({
+      contractSha256: sha256,
+      definitionSha256: sha256,
+      implementationVersion: string,
+      dependencies: array(object({ id: string, kind: oneOf("managed-tool", "browser", "bundle"), version: string, fingerprint: sha256 })),
+      effects: object({ network: oneOf("none", "public-read") }),
+    }),
+    parameters: object({ supplied: { type: "object" }, effective: { type: "object" } }),
+    inputs: { type: "object" },
+    outputs: { type: "object", additionalProperties: array(toolArtifact) },
+    groups: array(object({ id: string, key: { type: "object" }, members: array(object({ role: string, artifact: toolArtifact })) })),
+    outputDirectory: string,
+  },
+  {
+    logs: object({}, { stdout: string, stderr: string }),
+    timing: object({ startedAt: string, finishedAt: string, durationMs: number }),
+  },
+);
+
 /** The `result` schema for a kind. */
 export const RESULT_SCHEMAS: Record<string, Schema> = {
   "moldesk.analysis": { anyOf: [analysisStructure, analysisFasta] },
@@ -233,4 +281,5 @@ export const RESULT_SCHEMAS: Record<string, Schema> = {
   "moldesk.interface": interfaceResult,
   "moldesk.fetch": fetchResult,
   "moldesk.model": modelResult,
+  "moldesk.tool-run": toolRunResult,
 };

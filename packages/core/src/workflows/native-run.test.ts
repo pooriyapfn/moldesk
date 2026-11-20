@@ -131,7 +131,7 @@ async function submit(paths: ReturnType<typeof tempPaths>, source: string, input
   expect(planned.valid, JSON.stringify(planned.diagnostics)).toBe(true);
   storeWorkflowPlan(source, planned.plan!, { paths });
   const approval = createWorkflowApproval(planned.plan!.planId, { paths });
-  const submitted = submitWorkflowRun(approval.approvalId, { paths });
+  const submitted = await submitWorkflowRun(approval.approvalId, { paths });
   return { planned: planned.plan!, approval, submitted };
 }
 
@@ -226,7 +226,7 @@ describe("native (v1alpha2) workflow execution", () => {
     storeWorkflowPlan(MPNN, planned.plan!, { paths });
     const approval = createWorkflowApproval(planned.plan!.planId, { paths });
     fs.appendFileSync(original, "REMARK changed after planning\n");
-    expect(() => submitWorkflowRun(approval.approvalId, { paths })).toThrowError(expect.objectContaining({ code: "WORKFLOW_INPUT_CHANGED" }));
+    await expect(submitWorkflowRun(approval.approvalId, { paths })).rejects.toThrowError(expect.objectContaining({ code: "WORKFLOW_INPUT_CHANGED" }));
     const store = WorkflowStore.open(paths);
     try {
       expect(store.getApproval(approval.approvalId)?.runId).toBeNull();
@@ -402,7 +402,7 @@ describe("native DiffDock companion job", () => {
     installDiffdockSource(paths, record);
     const dir = jobDir();
     const { planned, submitted } = await submit(paths, DIFFDOCK, { job: path.join(dir, "job.json") });
-    if (planned.schemaVersion !== 2) throw new Error("unreachable");
+    if (planned.schemaVersion !== 3) throw new Error("unreachable");
     expect(planned.companions[0]!.files.map((f) => f.id)).toEqual(["ligand", "protein"]);
     const staged = path.join(submitted.runDir, "inputs", "dock", "input");
     expect(fs.existsSync(path.join(staged, "job.json"))).toBe(true);
@@ -438,7 +438,7 @@ describe("native DiffDock companion job", () => {
     storeWorkflowPlan(DIFFDOCK, planned.plan!, { paths });
     const approval = createWorkflowApproval(planned.plan!.planId, { paths });
     fs.appendFileSync(path.join(dir, "protein.pdb"), "REMARK changed\n");
-    expect(() => submitWorkflowRun(approval.approvalId, { paths })).toThrowError(expect.objectContaining({ code: "WORKFLOW_INPUT_CHANGED" }));
+    await expect(submitWorkflowRun(approval.approvalId, { paths })).rejects.toThrowError(expect.objectContaining({ code: "WORKFLOW_INPUT_CHANGED" }));
     const store = WorkflowStore.open(paths);
     try {
       expect(store.getApproval(approval.approvalId)?.runId).toBeNull();
@@ -491,7 +491,7 @@ describe("native recovery, drift and cancellation", () => {
     storeWorkflowPlan(MPNN, planned.plan!, { paths });
     const approval = createWorkflowApproval(planned.plan!.planId, { paths });
     identity.version = "9.9.9";
-    expect(() => submitWorkflowRun(approval.approvalId, { paths })).toThrowError(
+    await expect(submitWorkflowRun(approval.approvalId, { paths })).rejects.toThrowError(
       expect.objectContaining({ code: "WORKFLOW_OPERATION_CONTRACT_MISMATCH" }),
     );
     const store = WorkflowStore.open(paths);
@@ -502,7 +502,7 @@ describe("native recovery, drift and cancellation", () => {
     }
 
     identity.version = undefined;
-    const submitted = submitWorkflowRun(approval.approvalId, { paths });
+    const submitted = await submitWorkflowRun(approval.approvalId, { paths });
     identity.version = "9.9.9";
     const calls: ExecuteRequest[] = [];
     await expect(executeWorkflowRun(submitted.runId, { paths, runtimeProvider: provider(calls) })).rejects.toMatchObject({

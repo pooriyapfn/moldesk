@@ -152,6 +152,35 @@ export interface ModelOperationContract extends OperationContractBase {
   readonly requirements: { readonly installation: "ready" };
 }
 
+/** Serializable declaration that a tool needs a resolved external dependency (never a path or handle). */
+export interface ToolDependencyRequirement {
+  readonly id: string;
+}
+
+/** Closed metadata describing the externally visible effects of a tool. */
+export interface ToolOperationEffects {
+  readonly network: "none" | "public-read";
+}
+
+/** Closed, serializable cross-parameter constraints evaluated by the shared parameter validator. */
+export type ToolParameterRule =
+  | { readonly kind: "nonempty"; readonly parameter: string }
+  | { readonly kind: "distinct"; readonly parameters: readonly [string, string] }
+  | { readonly kind: "exclusive-minimum"; readonly parameter: string; readonly value: number }
+  | {
+      readonly kind: "forbids-when";
+      readonly parameter: string;
+      readonly equals: string | number | boolean;
+      readonly forbidden: readonly string[];
+    };
+
+export type ToolOperationRequirements =
+  | { readonly installation: "none" }
+  | {
+      readonly installation: "tool-dependencies";
+      readonly dependencies: readonly ToolDependencyRequirement[];
+    };
+
 export interface ToolOperationContract extends OperationContractBase {
   readonly kind: "tool";
   readonly execution: {
@@ -159,7 +188,11 @@ export interface ToolOperationContract extends OperationContractBase {
     readonly runner: "core-tool";
     readonly handler: string;
   };
-  readonly requirements: { readonly installation: "none" };
+  readonly requirements: ToolOperationRequirements;
+  /** Absent means `network: "none"`. */
+  readonly effects?: ToolOperationEffects;
+  /** Absent means no extra rules. */
+  readonly parameterRules?: readonly ToolParameterRule[];
 }
 
 export type OperationContract = ModelOperationContract | ToolOperationContract;

@@ -232,7 +232,7 @@ function statusView(status: string) {
 
 describe("moldesk workflow run", () => {
   it("reports ok and exits 0 for a succeeded run", async () => {
-    state.submitWorkflowRun.mockReturnValue({ runId: "run-1", planId: "plan-1", duplicate: false, runDir: "/tmp/run-1" });
+    state.submitWorkflowRun.mockResolvedValue({ runId: "run-1", planId: "plan-1", duplicate: false, runDir: "/tmp/run-1" });
     state.executeWorkflowRun.mockResolvedValue(summary("succeeded"));
     await run("run", "approval-1", "--json");
     expect(singleJson()).toMatchObject({ status: "ok", runStatus: "succeeded", runId: "run-1", duplicate: false });
@@ -244,7 +244,7 @@ describe("moldesk workflow run", () => {
     ["cancelled", undefined, 8],
     ["interrupted", { code: "WORKFLOW_EXECUTION_FAILED", message: "stopped" }, 10],
   ])("exits %s with a nonzero code and one JSON value that is not status ok", async (runStatus, error, code) => {
-    state.submitWorkflowRun.mockReturnValue({ runId: "run-1", planId: "plan-1", duplicate: false, runDir: "/tmp/run-1" });
+    state.submitWorkflowRun.mockResolvedValue({ runId: "run-1", planId: "plan-1", duplicate: false, runDir: "/tmp/run-1" });
     state.executeWorkflowRun.mockResolvedValue(summary(runStatus, error));
     await run("run", "approval-1", "--json");
     expect(singleJson()).toMatchObject({ status: runStatus, runStatus, runId: "run-1" });
@@ -252,7 +252,7 @@ describe("moldesk workflow run", () => {
   });
 
   it("does not start an executor for a duplicate submission and reports the original run's status", async () => {
-    state.submitWorkflowRun.mockReturnValue({ runId: "run-1", planId: "plan-1", duplicate: true, runDir: "/tmp/run-1" });
+    state.submitWorkflowRun.mockResolvedValue({ runId: "run-1", planId: "plan-1", duplicate: true, runDir: "/tmp/run-1" });
     state.getWorkflowStatus.mockReturnValue(statusView("succeeded"));
     await run("run", "approval-1", "--json");
     expect(state.executeWorkflowRun).not.toHaveBeenCalled();
@@ -263,7 +263,7 @@ describe("moldesk workflow run", () => {
 
   it("passes an abort signal that SIGINT triggers, and removes its handlers afterwards", async () => {
     const baseline = [process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")];
-    state.submitWorkflowRun.mockReturnValue({ runId: "run-1", planId: "plan-1", duplicate: false, runDir: "/tmp/run-1" });
+    state.submitWorkflowRun.mockResolvedValue({ runId: "run-1", planId: "plan-1", duplicate: false, runDir: "/tmp/run-1" });
     let seen: AbortSignal | undefined;
     state.executeWorkflowRun.mockImplementation(async (_id: string, options: { signal: AbortSignal }) => {
       seen = options.signal;
@@ -280,7 +280,7 @@ describe("moldesk workflow run", () => {
 
   it("removes the signal handlers when execution throws", async () => {
     const baseline = process.listenerCount("SIGTERM");
-    state.submitWorkflowRun.mockReturnValue({ runId: "run-1", planId: "plan-1", duplicate: false, runDir: "/tmp/run-1" });
+    state.submitWorkflowRun.mockResolvedValue({ runId: "run-1", planId: "plan-1", duplicate: false, runDir: "/tmp/run-1" });
     state.executeWorkflowRun.mockRejectedValue(new Error("nope"));
     await run("run", "approval-1", "--json");
     expect(singleJson()).toMatchObject({ status: "error" });

@@ -1,4 +1,4 @@
-import type { OperationContract } from "@moldesk/adapters";
+import type { OperationContract, ToolParameterRule } from "@moldesk/adapters";
 import { OPERATION_DANGEROUS_KEYS, isOperationPlainObject, validateParams } from "@moldesk/adapters";
 import { compareStrings } from "./data.js";
 
@@ -20,7 +20,9 @@ export interface ProvidedOperationParameters {
  * dynamic/random defaults are only reported by name. Final resolution stays in `prepareRunParams`.
  */
 export function validateProvidedOperationParameters(
-  contract: Pick<OperationContract, "parameters" | "parameterDefaults">,
+  contract: Pick<OperationContract, "parameters" | "parameterDefaults"> & {
+    readonly parameterRules?: readonly ToolParameterRule[];
+  },
   supplied: unknown,
 ): ProvidedOperationParameters {
   const result: ProvidedOperationParameters = { errors: [], supplied: {}, staticValues: {}, unresolved: [] };
@@ -59,6 +61,9 @@ export function validateProvidedOperationParameters(
     const named = /parameter "([^"]+)"|--param ([^:]+):/.exec(message);
     result.errors.push({ ...(named ? { name: named[1] ?? named[2] } : {}), message });
   }
+  if (contract.parameterRules !== undefined && result.errors.length === 0) {
+    result.errors.push(...evaluateParameterRules(contract.parameterRules, copy, validated.effective));
+  }
   const provided = new Set(Object.keys(copy));
   const unresolved = new Set<string>();
   for (const name of dynamic) if (!provided.has(name)) unresolved.add(name);
@@ -69,4 +74,55 @@ export function validateProvidedOperationParameters(
   result.supplied = { ...copy };
   result.unresolved = [...unresolved].sort(compareStrings);
   return result;
+}
+
+/**
+ * Evaluate closed tool parameter rules against already coerced effective values. Pure: it only
+ * reports per-parameter errors and never invokes integration code.
+ */
+export function evaluateParameterRules(
+  rules: readonly ToolParameterRule[],
+  supplied: Readonly<Record<string, string>>,
+  effective: Readonly<Record<string, unknown>>,
+): Array<{ name?: string; message: string }> {
+  const errors: Array<{ name?: string; message: string }> = [];
+  for (const rule of rules) {
+    switch (rule.kind) {
+      case "nonempty": {
+        const value = effective[rule.parameter];
+        if (typeof value === "string" && value.trim().length === 0) {
+          errors.push({ name: rule.parameter, message: `Parameter "${rule.parameter}" must not be empty or whitespace-only.` });
+        }
+        break;
+      }
+      case "distinct": {
+        const [a, b] = rule.parameters;
+        if (effective[a] !== undefined && effective[a] === effective[b]) {
+          errors.push({ name: b, message: `Parameters "${a}" and "${b}" must have different values.` });
+        }
+        break;
+      }
+      case "exclusive-minimum": {
+        const value = effective[rule.parameter];
+        if (typeof value === "number" && !(value > rule.value)) {
+          errors.push({ name: rule.parameter, message: `Parameter "${rule.parameter}" must be greater than ${rule.value}.` });
+        }
+        break;
+      }
+      case "forbids-when": {
+        if (effective[rule.parameter] === rule.equals) {
+          for (const name of rule.forbidden) {
+            if (Object.prototype.hasOwnProperty.call(supplied, name)) {
+              errors.push({
+                name,
+                message: `Parameter "${name}" must not be supplied when "${rule.parameter}" is ${String(rule.equals)}.`,
+              });
+            }
+          }
+        }
+        break;
+      }
+    }
+  }
+  return errors;
 }

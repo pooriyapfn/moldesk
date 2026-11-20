@@ -19,6 +19,8 @@ import {
   workflowOperationCatalog,
   type WorkflowDiagnostic,
   type WorkflowPlan,
+  type WorkflowPlanStepV3,
+  isNativeWorkflowPlan,
   WORKFLOW_API_VERSIONS,
   WORKFLOW_API_VERSION_V1ALPHA1,
   type WorkflowApiVersion,
@@ -202,7 +204,7 @@ function cardinalityText(minItems: number, maxItems?: number): string {
 }
 
 function planText(plan: WorkflowPlan): string {
-  if (plan.schemaVersion === 2) {
+  if (isNativeWorkflowPlan(plan)) {
     const lines = [`Plan ${plan.planId}`, `Workflow ${plan.apiVersion}`, `Workflow sha256 ${plan.workflowSha256}`];
     for (const [name, input] of Object.entries(plan.inputs)) {
       const shown = input.descriptor.kind === "file" ? input.value : `${input.descriptor.semantic} value (${input.sizeBytes} bytes)`;
@@ -217,6 +219,18 @@ function planText(plan: WorkflowPlan): string {
       if (supplied.length > 0) lines.push(`    parameters: ${supplied.map(([k, v]) => `${k}=${v}`).join(" ")}`);
       if (step.parameters.deferred.length > 0) {
         lines.push(`    decided at run time (not approved as values): ${step.parameters.deferred.join(", ")}`);
+      }
+      const tool = (step as WorkflowPlanStepV3).tool;
+      if (tool) {
+        lines.push(`    tool: implementation ${tool.identity.implementationVersion} (definition ${tool.definitionSha256.slice(0, 12)}); network: ${tool.identity.effects.network}; timeout ${tool.timeoutMs} ms`);
+        if (tool.identity.effects.network === "public-read") {
+          lines.push("    effect: reads public data at execution time; output bytes are not known until then");
+        }
+        const effective = Object.entries(tool.effectiveParameters);
+        if (effective.length > 0) lines.push(`    effective parameters: ${effective.map(([k, v]) => `${k}=${String(v)}`).join(" ")}`);
+        for (const dep of tool.identity.dependencies) {
+          lines.push(`    dependency ${dep.id} ${dep.version} (${dep.kind}; fingerprint ${dep.fingerprint.slice(0, 12)}; ${dep.files.length} file(s))`);
+        }
       }
       const group = plan.companions.find((entry) => entry.stepId === step.id);
       for (const file of group?.files ?? []) {
@@ -376,7 +390,7 @@ export function registerWorkflowCommand(program: Command): void {
       const controller = new AbortController();
       const removeSignalHandlers = abortOnSignals(controller);
       try {
-        const submitted = submitWorkflowRun(approvalId);
+        const submitted = await submitWorkflowRun(approvalId, { signal: controller.signal });
         if (submitted.duplicate) {
           // A duplicate never starts a second executor: report the original run as it is now.
           reportRun(statusSummary(submitted.runId), options.json, { duplicate: true });

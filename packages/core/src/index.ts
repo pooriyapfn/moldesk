@@ -147,7 +147,7 @@ export type { Selector, SelectorNamespace } from "./schemas/selector.js";
 
 export { analyzeStructureFile } from "./analysis/analyze.js";
 export type { AnalysisResult, AnalyzeOptions, ChainAnalysis, ResidueId } from "./analysis/analyze.js";
-export { DEFAULT_INSPECT_RADIUS, inspectStructureFile } from "./analysis/inspect.js";
+export { DEFAULT_INSPECT_RADIUS, MAX_INSPECT_RADIUS, inspectStructureFile } from "./analysis/inspect.js";
 export type { InspectedResidue, InspectOptions, InspectResult, NeighborResidue } from "./analysis/inspect.js";
 export { buildSceneComponents, parseColor, parseColorBy, parseSceneFile, PLDDT_BINS, readSceneFile, resolveViewRequest } from "./analysis/scene.js";
 export type { ColorBy, HighlightSpec, SceneFile, ViewRequest, ViewSpec } from "./analysis/scene.js";
@@ -178,7 +178,7 @@ export { chainsToFasta, fastaValidationEnvelope, validateFasta, writeFastaFile }
 
 export { VERSION } from "./version.js";
 
-export { scoreProteinInterface } from "./analysis/interface.js";
+export { scoreProteinInterface, scoreProteinInterfaceArtifacts } from "./analysis/interface.js";
 export type { InterfaceScoreOptions, InterfaceScoreResult } from "./analysis/interface.js";
 export { resolveBoltzPredictionArtifacts, hashArtifact, verifyArtifact } from "./analysis/boltz-artifacts.js";
 export type { BoltzPredictionArtifacts, HashedFile } from "./analysis/boltz-artifacts.js";
@@ -325,7 +325,46 @@ export {
   runModelOperation,
   validateOperationContract,
   validateProvidedOperationParameters,
+  COMPILED_TOOL_DEFINITIONS,
+  buildToolIntegrationIdentity,
+  createToolDependencyResolver,
+  createToolRegistry,
+  createToolReport,
+  defineTool,
+  getDefaultToolRegistry,
+  makeToolDependencyIdentity,
+  runLocalTool,
+  runToolOperation,
+  serializeToolReport,
+  toolRunEnvelope,
+  toolDefinitionSha256,
+  validateToolDefinition,
+  validateToolReport,
 } from "./operations/index.js";
+export type {
+  LocalToolRun,
+  RunLocalToolOptions,
+  CreateToolRegistryOptions,
+  RunToolOperationDeps,
+  RunToolOperationOptions,
+  RunToolOperationResult,
+  ToolBoundInput,
+  ToolDefinition,
+  ToolDependencyIdentity,
+  ToolDependencyResolver,
+  ToolExecutionContext,
+  ToolIntegrationIdentity,
+  ToolOperationArtifact,
+  ToolOperationGroup,
+  ToolOperationInput,
+  ToolProducedGroup,
+  ToolProducedResult,
+  ToolRegistry,
+  ToolRegistryDescription,
+  ToolReport,
+} from "./operations/index.js";
+export { isNativeWorkflowPlan } from "./workflows/compiler.js";
+export type { WorkflowNativePlan, WorkflowPlanStepV3, WorkflowPlanV3, WorkflowToolStepMetadata } from "./workflows/compiler.js";
 export type {
   CreateOperationRegistryOptions,
   ModelOperationArtifact,
@@ -406,3 +445,17 @@ export type {
   WorkflowPlanOutputV2,
   WorkflowPlanStepV2,
 } from "./workflows/compiler.js";
+
+export { computeStructureMetric, METRIC_NAMES, projectMetric } from "./analysis/metrics.js";
+export type { MetricName, MetricProjection } from "./analysis/metrics.js";
+export {
+  arrangeComponents,
+  exportStructurePng,
+  PNG_DEFAULTS,
+  PNG_MAX_DIMENSION,
+  PNG_MIN_DIMENSION,
+  translatePngError,
+} from "./analysis/export-png.js";
+export type { ExportPngOptions, ExportPngResult } from "./analysis/export-png.js";
+export { CHROMIUM_PATH_ENV, CHROMIUM_PATH_OPTION, chromiumDependency } from "./operations/dependencies/chromium.js";
+export type { ConfidenceDiscovery } from "./analysis/confidence.js";

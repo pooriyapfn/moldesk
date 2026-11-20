@@ -17,6 +17,8 @@ import { registerStudioCommand } from "./commands/studio.js";
 import { registerUninstallCommand } from "./commands/uninstall.js";
 import { registerViewCommand } from "./commands/view.js";
 import { registerVisualizerCommand } from "./commands/visualizer.js";
+import { registerExportCommand } from "./commands/export-png.js";
+import { registerToolsCommand } from "./commands/tools.js";
 import { registerWorkflowCommand } from "./commands/workflow.js";
 
 const program = new Command();
@@ -42,6 +44,8 @@ registerSchemaCommand(program);
 registerCloudCommand(program);
 registerVisualizerCommand(program);
 registerWorkflowCommand(program);
+registerToolsCommand(program);
+registerExportCommand(program);
 registerStudioCommand(program);
 
 program.parse();

@@ -11,7 +11,7 @@ describe("operationContractFingerprint", () => {
   it("is a stable 64-char digest, including random-default contracts", () => {
     expect(fp(rfd4())).toMatch(/^[0-9a-f]{64}$/);
     expect(fp(rfd4())).toBe(fp(rfd4()));
-    expect(new Set(operationContractCatalog().map(fp)).size).toBe(9);
+    expect(new Set(operationContractCatalog().map(fp)).size).toBe(28);
   });
 
   it("ignores object key order but preserves array order", () => {

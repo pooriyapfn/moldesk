@@ -13,8 +13,10 @@ import { digest, sha256Text } from "../hash.js";
 import { readOperationArtifact } from "../operations/artifacts.js";
 import { canonicalize } from "./canonical.js";
 import {
-  WORKFLOW_PLAN_SCHEMA_VERSION_V2,
+  WORKFLOW_PLAN_SCHEMA_VERSION_V3,
   type PlanWorkflowOptions,
+  type WorkflowPlanStepV3,
+  type WorkflowToolStepMetadata,
   WorkflowCompileResult,
   WorkflowCompanionFileV2,
   WorkflowPlanResult,
@@ -23,6 +25,11 @@ import {
   WorkflowStepCompanionsV2,
   WorkflowStepRequirement,
 } from "./compiler.js";
+import { getMoldeskPaths } from "@moldesk/runtime";
+import { TOOL_DEFAULT_TIMEOUT_MS } from "../operations/run-tool.js";
+import { buildToolIntegrationIdentity, toolDefinitionSha256 } from "../operations/tool-identity.js";
+import type { ToolDependencyIdentity } from "../operations/tool-definition.js";
+import { declaredDependencyIds } from "../operations/tool-registry.js";
 import { currentWorkflowImplementationIdentity } from "./implementation-identity.js";
 import { normalizeProteinSequence } from "./operations.js";
 import type { WorkflowDiagnostic } from "./schema.js";
@@ -178,14 +185,19 @@ function parsedHasProtein(parsed: Awaited<ReturnType<typeof parseStructure>>): b
 
 export { MAX_PROTEIN_SEQUENCE_LENGTH };
 
-/** Shape-2 planning for `v1alpha2` documents. Metadata comes from the catalog; installs nothing. */
+/**
+ * Planning for `v1alpha2` documents, producing shape-3 plans. Metadata comes from the catalog;
+ * tool dependencies are resolved read-only (hashing actual files) and nothing is installed,
+ * executed, fetched or launched.
+ */
 export async function planWorkflowV2(
   source: WorkflowSource,
   compiled: WorkflowCompileResult,
   options: PlanWorkflowOptions,
   helpers: Resolve,
-  catalogAdapters: Readonly<Record<string, import("@moldesk/adapters").ModelAdapterDefinition>>,
+  catalog: import("./operations.js").WorkflowOperationCatalog,
 ): Promise<WorkflowPlanResult> {
+  const catalogAdapters = catalog.adapters;
   const workflow = compiled.workflowV2!;
   const steps = compiled.stepsV2!;
   const diagnostics: WorkflowDiagnostic[] = [];
@@ -222,6 +234,7 @@ export async function planWorkflowV2(
 
   const manifests = options.manifests ?? listAvailableModels();
   const requirements: WorkflowStepRequirement[] = [];
+  const toolMetadata = new Map<string, WorkflowToolStepMetadata>();
   const companions: WorkflowStepCompanionsV2[] = [];
 
   for (const step of steps) {
@@ -234,6 +247,53 @@ export async function planWorkflowV2(
       if (resolution.requirement) requirement.model = resolution.requirement;
     }
     requirements.push(requirement);
+
+    if (step.contract.kind === "tool") {
+      const definition = catalog.tools?.get(step.uses);
+      if (!definition) {
+        diagnostics.push({
+          code: "WORKFLOW_OPERATION_ADAPTER_MISSING",
+          message: `The injected catalog has no executable integration for tool "${step.uses}".`,
+          path: `${stepField}.uses`,
+        });
+        continue;
+      }
+      const dependencies: ToolDependencyIdentity[] = [];
+      for (const id of declaredDependencyIds(definition.contract)) {
+        const resolver = catalog.tools!.dependencyResolver(id);
+        try {
+          if (!resolver) throw new Error(`No resolver is registered for dependency "${id}".`);
+          dependencies.push(
+            (await resolver.resolve({ paths: options.paths ?? getMoldeskPaths(), ...(options.dependencyOptions?.[id] ? { options: options.dependencyOptions[id]! } : {}) })).identity,
+          );
+        } catch (error) {
+          diagnostics.push({
+            code: error instanceof MoldeskError && error.code.startsWith("TOOL_DEPENDENCY") ? error.code : "TOOL_DEPENDENCY_MISSING",
+            message: error instanceof Error ? error.message : String(error),
+            path: `${stepField}.uses`,
+          });
+        }
+      }
+      if (dependencies.length === declaredDependencyIds(definition.contract).length) {
+        toolMetadata.set(step.id, {
+          identity: buildToolIntegrationIdentity({
+            contract: definition.contract,
+            implementationVersion: definition.implementationVersion,
+            reportDataSchema: definition.reportDataSchema,
+            dependencies,
+          }),
+          ...(definition.reportDataSchema ? { reportDataSchema: JSON.parse(JSON.stringify(definition.reportDataSchema)) as Record<string, unknown> } : {}),
+          definitionSha256: toolDefinitionSha256({
+            contract: definition.contract,
+            implementationVersion: definition.implementationVersion,
+            reportDataSchema: definition.reportDataSchema,
+          }),
+          effectiveParameters: JSON.parse(JSON.stringify(step.parameters.staticValues)) as WorkflowToolStepMetadata["effectiveParameters"],
+          timeoutMs: options.toolTimeoutMs ?? TOOL_DEFAULT_TIMEOUT_MS,
+        });
+      }
+      continue;
+    }
 
     if (step.mode !== "native-model" || step.contract.kind !== "model") continue;
     const adapter = Object.prototype.hasOwnProperty.call(catalogAdapters, step.contract.model.name)
@@ -323,12 +383,13 @@ export async function planWorkflowV2(
 
   const workflowSha256 = helpers.sourceSha256(source);
   const execution = { ...workflow.spec.execution };
-  const planSteps = steps.map((step) => ({
+  const planSteps: WorkflowPlanStepV3[] = steps.map((step) => ({
     ...step,
     implementation: currentWorkflowImplementationIdentity(),
+    ...(toolMetadata.has(step.id) ? { tool: toolMetadata.get(step.id)! } : {}),
   }));
   const body = {
-    schemaVersion: WORKFLOW_PLAN_SCHEMA_VERSION_V2,
+    schemaVersion: WORKFLOW_PLAN_SCHEMA_VERSION_V3,
     apiVersion: workflow.apiVersion,
     execution,
     workflowSha256,

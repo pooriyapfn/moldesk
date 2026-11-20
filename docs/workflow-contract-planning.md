@@ -135,7 +135,7 @@ current catalog: a changed contract, preset binding or implementation identity f
 
 | | Shape 1 (`v1alpha1`) | Shape 2 (`v1alpha2`) |
 | --- | --- | --- |
-| Planning | `planWorkflow` (`compiler.ts`) | `planWorkflowV2` (`planning-v2.ts`), reached from `planWorkflow` |
+| Planning | `planWorkflow` (`compiler.ts`) | `planWorkflowV2` (`planning-native.ts`), reached from `planWorkflow` |
 | Stored-plan reader | `parseStoredWorkflowPlan` (`plan-compatibility.ts`), returned unchanged | same function plus `validateStoredPlanV2` (`stored-plan-v2.ts`) |
 | Staging and execution | `stageRunDirectory`, `executeWorkflowRun` loop (`execute.ts`), preset model bridge (`model-step.ts`) | `stageNativeRunDirectory`, `runNativePlan` (`native-run.ts`), `executeNativeModelStep` (`model-step.ts`) |
 | Outputs | singular `WorkflowAttemptOutputs` | `WorkflowNativeAttemptOutputs` collections and groups |
@@ -150,3 +150,29 @@ policy-driven recovery, caching and cancellation from the shared operation contr
 
 - See the compatibility decisions above for why `v1alpha1` stays on shape 1.
 - Collection selection, fan-out and cloud execution are out of scope.
+
+## Plan shape 3 and registered tools
+
+New `v1alpha2` plans are shape 3: shape 2 plus, for each tool step, the integration identity (contract
+fingerprint, definition hash, implementation version), the resolved dependency identities (planning
+resolves them read-only and starts nothing), the effective typed parameters, the timeout and the
+declared effects. Approval summaries show all of it, including whether output bytes are only known
+after execution (public-read fetch tools). Stored plans are validated against the registry and against
+each other: a recomputed but inconsistent plan is rejected. See
+[Generic tool integrations](generic-tool-integrations.md) and [Tool catalog](tool-catalog.md).
+
+## Submission and start are asynchronous
+
+```ts
+const submitted = await submitWorkflowRun(approvalId, { paths?, planId?, workspaceRoot?, catalog?, signal? }); // Promise<SubmittedWorkflowRun>
+const started = await startWorkflowRun(approvalId, { ...executionOptions }); // Promise<StartedWorkflowRun>
+```
+
+`submitWorkflowRun` and `startWorkflowRun` return promises because shape-3 submission re-resolves each
+tool step's recorded dependencies (read-only) before the one-use approval is consumed. Order of
+checks: approval and plan lookup (a duplicate returns the first run immediately), contract and
+implementation bindings, dependency identities, then the `signal`. A drifted or missing dependency
+(`TOOL_DEPENDENCY_CHANGED` / `TOOL_DEPENDENCY_MISSING`) or an aborted `signal` (`WORKFLOW_RUN_CANCELLED`)
+leaves the approval unconsumed and creates no run directory or run record, so the same approval can be
+submitted again. `startWorkflowRun` forwards its `signal` to submission; `moldesk workflow run` and
+Studio pass theirs, and Studio's shutdown aborts a submission still in preflight and drains admitted runs.

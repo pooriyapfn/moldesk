@@ -73,7 +73,7 @@ async function submitApproved(paths: TempPaths, source: string, inputs: Record<s
   expect(planned.valid, JSON.stringify(planned.diagnostics)).toBe(true);
   storeWorkflowPlan(source, planned.plan!, { paths });
   const approval = createWorkflowApproval(planned.plan!.planId, { paths });
-  const submitted = submitWorkflowRun(approval.approvalId, { paths });
+  const submitted = await submitWorkflowRun(approval.approvalId, { paths });
   return { planned: planned.plan!, approval, submitted };
 }
 
@@ -214,7 +214,7 @@ describe("workflow execution", () => {
     expect(envelope.input.sha256).toBe(planned.inputs.structure!.sha256);
     expect(fs.readFileSync(path.join(summary.runDir, "workflow.yaml"), "utf8")).toBe(source);
 
-    const duplicate = submitWorkflowRun(approval.approvalId, { paths });
+    const duplicate = await submitWorkflowRun(approval.approvalId, { paths });
     expect(duplicate).toMatchObject({ runId: submitted.runId, duplicate: true });
 
     const views = await getWorkflowArtifacts(submitted.runId, { paths });
@@ -266,7 +266,7 @@ describe("workflow execution", () => {
 
     fs.appendFileSync(input, "\nREM tampered\n");
 
-    expect(() => submitWorkflowRun(approval.approvalId, { paths })).toThrow(/changed after planning/);
+    await expect(submitWorkflowRun(approval.approvalId, { paths })).rejects.toThrow(/changed after planning/);
     const store = WorkflowStore.open(paths);
     try {
       expect(store.getApproval(approval.approvalId)?.runId).toBeNull();
@@ -282,8 +282,8 @@ describe("workflow execution", () => {
     const before = attempts(paths, submitted.runId);
     expect(before).toHaveLength(2);
 
-    expect(submitWorkflowRun(approval.approvalId, { paths })).toMatchObject({ runId: submitted.runId, duplicate: true });
-    expect(startWorkflowRun(approval.approvalId, { paths })).toMatchObject({ runId: submitted.runId, duplicate: true });
+    expect(await submitWorkflowRun(approval.approvalId, { paths })).toMatchObject({ runId: submitted.runId, duplicate: true });
+    expect(await startWorkflowRun(approval.approvalId, { paths })).toMatchObject({ runId: submitted.runId, duplicate: true });
     await new Promise((resolve) => setTimeout(resolve, 100));
 
     expect(attempts(paths, submitted.runId)).toEqual(before);
@@ -297,7 +297,7 @@ describe("workflow execution", () => {
     storeWorkflowPlan(source, planned.plan!, { paths });
     const approval = createWorkflowApproval(planned.plan!.planId, { paths });
 
-    const started = startWorkflowRun(approval.approvalId, { paths });
+    const started = await startWorkflowRun(approval.approvalId, { paths });
     expect(started.duplicate).toBe(false);
     const deadline = Date.now() + 15000;
     while (getWorkflowStatus(started.runId, { paths }).run.status !== "succeeded") {
@@ -314,7 +314,7 @@ describe("workflow execution", () => {
       storeWorkflowPlan(source, planned.plan!, { paths });
       const approval = createWorkflowApproval(planned.plan!.planId, { paths });
 
-      expect(() => submitWorkflowRun(approval.approvalId, { paths, planId: "f".repeat(64) })).toThrow(
+      await expect(submitWorkflowRun(approval.approvalId, { paths, planId: "f".repeat(64) })).rejects.toThrow(
         expect.objectContaining({ code: "WORKFLOW_APPROVAL_PLAN_MISMATCH" }),
       );
       const store = WorkflowStore.open(paths);
@@ -340,7 +340,7 @@ describe("workflow execution", () => {
       storeWorkflowPlan(source, planned.plan!, { paths });
       const approval = createWorkflowApproval(planned.plan!.planId, { paths });
 
-      expect(() => submitWorkflowRun(approval.approvalId, { paths, workspaceRoot: other })).toThrow(
+      await expect(submitWorkflowRun(approval.approvalId, { paths, workspaceRoot: other })).rejects.toThrow(
         expect.objectContaining({ code: "WORKFLOW_INPUT_OUTSIDE_WORKSPACE" }),
       );
     });
@@ -364,7 +364,7 @@ describe("workflow execution", () => {
       expect(planned.valid, JSON.stringify(planned.diagnostics)).toBe(true);
       storeWorkflowPlan(source, planned.plan!, { paths });
       const approval = createWorkflowApproval(planned.plan!.planId, { paths });
-      const submitted = submitWorkflowRun(approval.approvalId, { paths });
+      const submitted = await submitWorkflowRun(approval.approvalId, { paths });
       fs.writeFileSync(path.join(submitted.runDir, "inputs/sequence.txt"), "AAAA");
 
       await expect(executeWorkflowRun(submitted.runId, { paths })).rejects.toMatchObject({
@@ -382,7 +382,7 @@ describe("workflow execution", () => {
       const planned = await planWorkflow(source, { inputs: { structure: original }, paths });
       storeWorkflowPlan(source, planned.plan!, { paths });
       const approval = createWorkflowApproval(planned.plan!.planId, { paths });
-      const submitted = submitWorkflowRun(approval.approvalId, { paths });
+      const submitted = await submitWorkflowRun(approval.approvalId, { paths });
 
       const crash = crashAtFinish(2);
       await expect(executeWorkflowRun(submitted.runId, { paths })).rejects.toMatchObject({ code: "WORKFLOW_OWNER_LOST" });

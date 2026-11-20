@@ -1,7 +1,9 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { getMoldeskPaths, runCommand, type InstallCommandRunner, type MoldeskPaths } from "@moldesk/runtime";
+import { createHash } from "node:crypto";
+import type { ViewerBundle } from "@moldesk/visualizer";
+import { getMoldeskPaths, runCommand, type MoldeskPaths } from "@moldesk/runtime";
 import { MoldeskError } from "../errors.js";
 import { ENVELOPE_SCHEMA_VERSION, type AnalysisEnvelope } from "../schemas/envelope.js";
 import { requireUsalign, USALIGN_CITATION } from "../tools/usalign.js";
@@ -24,11 +26,19 @@ export interface CompareOptions {
   /** Align all polymer chains of the first model of each structure (`-mm 1 -ter 1`). */
   multimer?: boolean;
   /** Also write an overlay report: B moved onto A, a deviation chart, residues above the threshold highlighted. */
-  report?: { outputPath: string; deviationThreshold?: number; env?: NodeJS.ProcessEnv };
+  report?: { outputPath: string; deviationThreshold?: number; maxDeviationThreshold?: number; allowZeroDeviationThreshold?: boolean; env?: NodeJS.ProcessEnv; /** Verified bundle seam for workflow tools. */ bundle?: ViewerBundle };
   paths?: MoldeskPaths;
   /** Test seam; defaults to spawning the installed binary. */
-  runner?: InstallCommandRunner;
+  runner?: (command: string, args: string[], options: Parameters<typeof runCommand>[2]) => ReturnType<typeof runCommand>;
   timeoutMs?: number;
+  /** Cancels before work, before spawn, while running and before outputs are returned. */
+  signal?: AbortSignal;
+  /**
+   * Internal seam for workflow tools: the exact executable a verified dependency approved. It is
+   * re-hashed immediately before launch; a mismatch fails closed. Never taken from user input, and
+   * when absent the installed, receipt-verified binary is used as before.
+   */
+  verifiedUsalign?: { executable: string; sha256: string; version: string };
 }
 
 export interface MappedResidue extends ResidueId {
@@ -55,6 +65,25 @@ export interface CompareResult {
   citation: string[];
   /** Present when `report` was requested. */
   report?: PublishedReport & { deviationThreshold: number; residuesAboveThreshold: number };
+}
+
+function throwIfCancelled(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw fail("COMPARE_CANCELLED", "The comparison was cancelled.", "Run the comparison again.");
+}
+
+function resolveUsalign(options: CompareOptions): { executable: string; version: string } {
+  const verified = options.verifiedUsalign;
+  if (!verified) return requireUsalign(options.paths ?? getMoldeskPaths());
+  let actual: string;
+  try {
+    actual = createHash("sha256").update(fs.readFileSync(verified.executable)).digest("hex");
+  } catch {
+    throw fail("USALIGN_DAMAGED", "The approved US-align executable is no longer readable.", "Run `moldesk install usalign --reinstall --yes`, then plan again.");
+  }
+  if (actual !== verified.sha256) {
+    throw fail("USALIGN_DAMAGED", "The US-align executable changed after it was verified.", "Plan and approve the workflow again.");
+  }
+  return verified;
 }
 
 function fail(code: string, message: string, remediation: string, details?: Record<string, unknown>): MoldeskError {
@@ -173,10 +202,11 @@ export async function compareStructureFiles(fileA: string, fileB: string, option
     throw fail("INVALID_COMPARE_ARGS", "--multimer cannot be combined with --chain-a or --chain-b.", "Use --multimer alone to align all chains, or choose one chain from each structure.");
   }
   if (options.report) {
-    checkDeviationThreshold(options.report.deviationThreshold ?? DEFAULT_DEVIATION_THRESHOLD);
+    checkDeviationThreshold(options.report.deviationThreshold ?? DEFAULT_DEVIATION_THRESHOLD, options.report.maxDeviationThreshold, options.report.allowZeroDeviationThreshold);
     checkReportOutput(options.report.outputPath);
   }
-  const usalign = requireUsalign(options.paths ?? getMoldeskPaths());
+  throwIfCancelled(options.signal);
+  const usalign = resolveUsalign(options);
   const inputA = readStructureInput(fileA);
   const inputB = readStructureInput(fileB);
   const [parsedA, parsedB] = [await parseStructure(inputA), await parseStructure(inputB)];
@@ -197,13 +227,15 @@ export async function compareStructureFiles(fileA: string, fileB: string, option
   if (multimer) args.push("-mm", "1", "-ter", "1");
   else args.push("-chain1", picked[0][0].chain.authId || "_", "-chain2", picked[1][0].chain.authId || "_");
 
+  throwIfCancelled(options.signal);
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "moldesk-usalign-"));
   let result;
   try {
-    result = await (options.runner ?? runCommand)(usalign.executable, args, { cwd, env: { PATH: process.env.PATH ?? "" }, timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS });
+    result = await (options.runner ?? runCommand)(usalign.executable, args, { cwd, env: { PATH: process.env.PATH ?? "" }, timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS, ...(options.signal ? { signal: options.signal, gracefulTimeoutMs: 2000 } : {}) });
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true });
   }
+  if (result.cancelled) throw fail("COMPARE_CANCELLED", "The comparison was cancelled.", "Run the comparison again.");
   if (result.timedOut) throw fail("USALIGN_TIMEOUT", "US-align timed out.", "Compare a smaller selection (--chain-a / --chain-b) or fewer chains.");
   if (result.stdout.length > MAX_OUTPUT_BYTES) throw fail("USALIGN_OUTPUT_TOO_LARGE", "US-align produced unexpectedly large output.", "Compare a smaller selection.");
   if (!result.stdout.includes("Aligned length=")) {
@@ -237,8 +269,10 @@ export async function compareStructureFiles(fileA: string, fileB: string, option
     warnings,
     provenance: { moldeskVersion: VERSION, tool: { name: "usalign", version: usalign.version } },
   };
+  throwIfCancelled(options.signal);
   if (options.report) {
-    envelope.result.report = await createComparisonReport(envelope.result, { ...options.report, outputPath: options.report.outputPath });
+    envelope.result.report = await createComparisonReport(envelope.result, { ...options.report, outputPath: options.report.outputPath, ...(options.signal ? { signal: options.signal } : {}) });
   }
+  throwIfCancelled(options.signal);
   return envelope;
 }
