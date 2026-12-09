@@ -214,7 +214,7 @@ try {
     }
     const page = await (await fetch(studioInfo.url)).text();
     const session = /const SESSION = "([a-f0-9]+)";/.exec(page)?.[1];
-    if (!page.includes("MoleDesk Studio") || !session) {
+    if (!page.includes("MoleculeDesk Studio") || !session) {
       throw new Error("Packed Studio page is missing its page or session.");
     }
     const rejected = await fetch(`${studioInfo.url}/api/workspace`);

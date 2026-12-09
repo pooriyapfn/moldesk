@@ -117,7 +117,7 @@ describe("Studio server", () => {
   it("serves the page and lists workspace YAML", async () => {
     const page = await fetch(studio.url);
     expect(page.status).toBe(200);
-    expect(await page.text()).toContain("MoleDesk Studio");
+    expect(await page.text()).toContain("MoleculeDesk Studio");
 
     const workspace = await json<{ files: Array<{ path: string }> }>("/api/workspace");
     expect(workspace.files.map((file) => file.path)).toContain("structure-analysis.yaml");

@@ -1,6 +1,6 @@
-# MoleDesk Workflows & Studio implementation plan
+# MoleculeDesk Workflows & Studio implementation plan
 
-Build one local workflow from YAML through the CLI and Studio using shared core services. Agents use the existing MoleDesk skill to drive the CLI. Ship an offline `import → analyze` example using the committed crambin structure, then exercise `Boltz monomer prediction → analyze` on an existing managed local Python installation. Follow the matching [test plan](./workflows-studio-test-plan.md) after each step.
+Build one local workflow from YAML through the CLI and Studio using shared core services. Agents use the existing MoleculeDesk skill to drive the CLI. Ship an offline `import → analyze` example using the committed crambin structure, then exercise `Boltz monomer prediction → analyze` on an existing managed local Python installation. Follow the matching [test plan](./workflows-studio-test-plan.md) after each step.
 
 Keep new workflow logic in `packages/core/src/workflows/` and transport code in `apps/cli/`. The first slice uses the repo's YAML parser, Ajv, SQLite driver, and offline viewer. Use serial execution, same-run resume, and a small cross-run cache for CPU steps. Defer workflow Docker and RunPod execution, parallel scheduling, automatic retries, and advanced Studio editing. Local `runModel` currently executes Python. Future RunPod support should call `planCloudRun` and `runCloudModel` with the existing quote, approval, and recovery contracts.
 
@@ -83,9 +83,9 @@ Add `examples/workflows/boltz-analysis.yaml` for the model smoke. Replace the `s
 
 **Done when** the CPU example succeeds in a temporary home, duplicate submission produces one run, a downstream step consumes a verified artifact, and an interrupted run resumes from verified outputs.
 
-## 4. Extend the existing MoleDesk agent skill
+## 4. Extend the existing MoleculeDesk agent skill
 
-**Update** the shared [MoleDesk skill](../plugins/moldesk/skills/moldesk/SKILL.md) used by Claude Code and Codex. Add a trigger for declarative YAML workflows and route agents to the existing CLI and recipe references.
+**Update** the shared [MoleculeDesk skill](../plugins/moldesk/skills/moldesk/SKILL.md) used by Claude Code and Codex. Add a trigger for declarative YAML workflows and route agents to the existing CLI and recipe references.
 
 - In [the CLI reference](../plugins/moldesk/skills/moldesk/references/cli.md), document the `workflow` subcommands, inputs, output fields and IDs, and how to read diagnostics. Direct agents to `moldesk workflow schema --json` for the live YAML schema and registered operation contracts, and to `moldesk describe <model> --json` for model details.
 - In [the workflow recipes](../plugins/moldesk/skills/moldesk/references/workflows.md), add the local `import → analyze` flow. Have the agent discover the schema, write YAML in the task directory, validate it, plan with explicit input bindings, and show the plan to the user. If the installed CLI lacks `workflow`, tell the user which capability is unavailable.

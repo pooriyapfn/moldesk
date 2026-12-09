@@ -58,6 +58,7 @@ Boltz-2, OpenDDE, DiffDock-L and BindCraft2 runs write an **offline, self-contai
 - **Dock small molecules** with [DiffDock-L](https://moleculedesk.com/docs/models/diffdock).
 - **Run binder campaigns** with [BindCraft2](https://moleculedesk.com/docs/models/bindcraft2) (beta).
 - **Fetch, analyze and compare structures** from PDB, AlphaFold DB and UniProt (`moldesk fetch`, `analyze`, `inspect`, `compare`, `describe`), with a stable JSON output. → [EGFR end-to-end example](examples/egfr-end-to-end/README.md)
+- **Chain steps into reproducible workflows.** Describe a pipeline in YAML, approve it in your terminal, run it, and inspect the results in MoleculeDesk Studio (`moldesk studio`). → [Build your first workflow](https://moleculedesk.com/docs/guides/workflows-and-studio)
 - **Use your own cloud GPU when you need one.** Add `--compute runpod` to run on your own Runpod account and get verified results back on your machine. → [Cloud guide](https://moleculedesk.com/docs/guides/runpod-cloud-execution)
 
 ## Supported models

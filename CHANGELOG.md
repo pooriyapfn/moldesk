@@ -28,6 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Declarative YAML workflows (`moldesk workflow schema|validate|plan|approve|run|status|artifacts|resume|cancel`).
+  Workflows chain versioned operations (`moldesk/import-structure@1`, `moldesk/structure-analysis@1`,
+  `moldesk/boltz@1`) with typed inputs and outputs. Plans get a stable ID, runs need a single-use approval
+  made in an interactive terminal, artifacts are hashed and checked before reuse, and interrupted runs
+  resume from verified outputs. Local, serial execution only. Examples in `examples/workflows/`.
+- MoleculeDesk Studio (`moldesk studio --workspace <dir>`): a page served only on `127.0.0.1` to edit,
+  validate and plan workflows, watch runs, download artifacts and preview structures in 3D. Studio cannot
+  approve plans. **Not yet verified: the Boltz-2 workflow step on a GPU machine.**
+- The agent skill documents workflows and drives them through the CLI.
+
 - RFD4-Proteina (`rfd4-proteina`): protein, binder, enzyme and antibody design from YAML/JSON
   condition specs, Linux/NVIDIA only (CUDA 12 build, BSD-3-Clause code and weights). Generation only:
   no metrics, refolding or reward-guided search. The manifest pins the PyPI wheel, its full

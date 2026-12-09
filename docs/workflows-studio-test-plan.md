@@ -1,4 +1,4 @@
-# MoleDesk Workflows & Studio test plan
+# MoleculeDesk Workflows & Studio test plan
 
 Run each gate after the matching step in the [implementation plan](./workflows-studio-implementation-plan.md). The commands below target the proposed code and test filenames. The default suite uses the committed crambin fixture, synthetic runner failures, and a temporary `MOLDESK_HOME`. GPU execution is a separate smoke test.
 
@@ -87,7 +87,7 @@ node apps/cli/dist/index.js workflow artifacts "$run_id" --json
 
 Expect `succeeded`, a PDB `protein_structure` artifact, and a JSON `report` artifact. Submit the same approval again and check the run ID and attempt counts remain identical.
 
-## 4. Test the MoleDesk skill against the built CLI
+## 4. Test the MoleculeDesk skill against the built CLI
 
 Reuse the existing skill command checker. Smoke-test the [shared skill](../plugins/moldesk/skills/moldesk/SKILL.md) in Claude Code and Codex using the built CLI, the CPU fixture, and an isolated `MOLDESK_HOME` per smoke.
 
@@ -123,7 +123,7 @@ node apps/cli/dist/index.js studio --workspace "$PWD" --no-open
 
 Open the printed URL and use `examples/workflows/structure-analysis.yaml` with `packages/visualizer/test/fixtures/1CRN.pdb` as input. Watch both steps, open the structure preview, and compare the downloaded report with the direct CLI analysis. Repeat with the installed tarball against a copied fixture in a separate directory.
 
-Before release, run the repo checks on Node 20 and a clean checkout. Run the model smoke separately using an already prepared MoleDesk home with supported hardware. Use the sequence of the public [crambin fixture](../packages/visualizer/test/fixtures/1CRN.pdb).
+Before release, run the repo checks on Node 20 and a clean checkout. Run the model smoke separately using an already prepared MoleculeDesk home with supported hardware. Use the sequence of the public [crambin fixture](../packages/visualizer/test/fixtures/1CRN.pdb).
 
 ```sh
 node apps/cli/dist/index.js workflow plan examples/workflows/boltz-analysis.yaml \
