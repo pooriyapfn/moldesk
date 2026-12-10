@@ -73,7 +73,7 @@ Boltz-2, OpenDDE, DiffDock-L and BindCraft2 runs write an **offline, self-contai
 | [BindCraft2](https://moleculedesk.com/docs/models/bindcraft2) | Binder design campaigns | — | 🧪 | — |
 | ColabFold · AlphaFold · Chai | | 🔜 | 🔜 | 🔜 |
 
-✅ available · 🧪 beta or partly verified · 🔜 planned · — not supported. See [model compatibility](https://moleculedesk.com/docs/model-compatibility) for the exact hardware each result was verified on, and [benchmarks](https://moleculedesk.com/docs/benchmarks) for measured time and cost.
+✅ available · 🧪 beta or partly verified · 🔜 planned · — not supported. See [model compatibility](https://moleculedesk.com/docs/model-compatibility) for the exact hardware each result was verified on, and [benchmarks](https://moleculedesk.com/docs/benchmarks) for measured time and cost. Which open-source models come next, and why, is in the [model roadmap](docs/model-roadmap.md).
 
 MoleculeDesk does not redistribute models or weights. Each model stays under its own license; BindCraft2 is source-available with a hosting restriction.
 
