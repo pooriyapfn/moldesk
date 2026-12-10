@@ -8,7 +8,7 @@ export const metadata = {
 
 # Agent skills for Claude Code and Codex
 
-The MoleculeDesk skill teaches a coding agent how to use the `moldesk` CLI. Ask in plain language, for example "predict the structure of this sequence" or "which models can my Mac run?", and the agent:
+The MoleculeDesk plugin installs seven skills that teach a coding agent how to use the `moldesk` CLI. Ask in plain language, for example "predict the structure of this sequence" or "which models can my Mac run?", and the agent:
 
 - installs MoleculeDesk if it's missing (after asking you);
 - checks your hardware with `moldesk doctor` and `moldesk list` before choosing a model;
@@ -16,7 +16,23 @@ The MoleculeDesk skill teaches a coding agent how to use the `moldesk` CLI. Ask 
 - summarizes outputs, confidence scores, and where the 3D report is;
 - follows workflows such as design-then-fold (ProteinMPNN → Boltz-2) and ligand docking.
 
-The skill is written to keep you in control. The agent asks before installing models (some are over 15 GB), before sending sequences to a public MSA server, and before anything that costs money. It never asks for or handles cloud API keys.
+## The skills
+
+`moldesk` is the hub skill: the full CLI reference, the model guide, the cloud rules and the safety rules. The other six are task skills, one job each, that trigger on a narrower request and fall back to the hub skill for detail.
+
+| Skill | What you ask for | What runs |
+| --- | --- | --- |
+| `moldesk` | Anything about MoleculeDesk; the reference the others build on | — |
+| `moldesk-machine-check` | "Can my Mac run Boltz-2?", "what will installing this cost me?" | `doctor`, `list`, `describe` — no model |
+| `moldesk-structure-report` | "What's in 1M17?", "which residues line this pocket?", "show it in 3D" | `fetch`, `analyze`, `inspect`, `view` — no model |
+| `moldesk-fold-check` | "How close is this prediction to the crystal structure?" | Boltz-2, then US-align |
+| `moldesk-ligand-affinity` | "Rank these ligands against my target" | Boltz-2, one complex per ligand |
+| `moldesk-design-refold` | "Design sequences for this backbone and check they fold back" | ProteinMPNN or LigandMPNN, Boltz-2, US-align |
+| `moldesk-dock-and-inspect` | "Dock this molecule and tell me what the pose touches" | DiffDock-L (Linux + NVIDIA), then `inspect` |
+
+You do not pick a skill: the agent loads whichever matches what you asked. In Claude Code you can also call one by name, for example `/moldesk:moldesk-fold-check`.
+
+Every skill is written to keep you in control. The agent asks before installing models (some are over 15 GB), before sending sequences to a public MSA server, and before anything that costs money. It never asks for or handles cloud API keys.
 
 ## Claude Code
 
@@ -29,7 +45,7 @@ claude plugin marketplace add pooriyapfn/moldesk
 claude plugin install moldesk@moldesk
 ```
 
-Start a new session. Claude uses the skill automatically when a task matches; you can also call it directly with `/moldesk:moldesk`. Inside a session, `/plugin install moldesk --marketplace pooriyapfn/moldesk` does the same.
+Start a new session. Claude uses whichever skill matches the task; you can also call one directly, for example `/moldesk:moldesk` or `/moldesk:moldesk-fold-check`. Inside a session, `/plugin install moldesk --marketplace pooriyapfn/moldesk` does the same.
 
 Update later with `claude plugin marketplace update moldesk`, then `claude plugin update moldesk@moldesk`.
 
@@ -37,19 +53,19 @@ Update later with `claude plugin marketplace update moldesk`, then `claude plugi
 
 <CopyCommand command="codex plugin marketplace add pooriyapfn/moldesk" />
 
-Then open Codex, enter `/plugins`, choose the MoleculeDesk marketplace, and install **moldesk**. The skill is available in the next session. Mention it explicitly with `$moldesk`, or just describe the task.
+Then open Codex, enter `/plugins`, choose the MoleculeDesk marketplace, and install **moldesk**. All seven skills are available in the next session. Mention one explicitly with `$moldesk` or `$moldesk-fold-check`, or just describe the task.
 
 ## Without a plugin manager
 
-The skill is a plain folder with a `SKILL.md` file, so you can copy it directly. For Codex:
+Each skill is a plain folder with a `SKILL.md` file, so you can copy them directly. For Codex:
 
-<CopyCommand command="mkdir -p ~/.agents/skills && curl -fsSL https://codeload.github.com/pooriyapfn/moldesk/tar.gz/main | tar -xz -C ~/.agents/skills --strip-components=4 moldesk-main/plugins/moldesk/skills/moldesk" />
+<CopyCommand command="mkdir -p ~/.agents/skills && curl -fsSL https://codeload.github.com/pooriyapfn/moldesk/tar.gz/main | tar -xz -C ~/.agents/skills --strip-components=4 moldesk-main/plugins/moldesk/skills" />
 
-For Claude Code, use the same command with `~/.claude/skills` instead of `~/.agents/skills`. Run it again to update.
+For Claude Code, use the same command with `~/.claude/skills` instead of `~/.agents/skills`. Run it again to update. To take a single skill, add its folder name to the end of the command, for example `moldesk-main/plugins/moldesk/skills/moldesk-structure-report`.
 
-The source is in the repository under [`plugins/moldesk/skills/moldesk`](https://github.com/pooriyapfn/moldesk/tree/main/plugins/moldesk/skills/moldesk).
+The source is in the repository under [`plugins/moldesk/skills`](https://github.com/pooriyapfn/moldesk/tree/main/plugins/moldesk/skills).
 
-## What the skill covers
+## What the hub skill covers
 
 | Topic | What the agent learns |
 | --- | --- |
@@ -60,7 +76,7 @@ The source is in the repository under [`plugins/moldesk/skills/moldesk`](https:/
 | Workflows | Smoke test, structure prediction, complex and affinity, docking, design-then-fold, binder campaigns, viewing structures |
 | Cloud | Runpod quotes, explicit cost approval, and cleanup. Cloud execution is [still disabled](/docs/guides/runpod-cloud-execution), and the skill says so |
 
-## Safety rules in the skill
+## Safety rules in every skill
 
 - Ask before installing MoleculeDesk or a model, and show download and disk sizes.
 - Ask before sending sequences off the machine (MSA server options, cloud uploads).

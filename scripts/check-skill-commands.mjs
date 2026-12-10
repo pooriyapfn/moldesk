@@ -147,7 +147,11 @@ export function checkMarkdown(file, markdown, helpFor) {
   return { errors, commands: mentioned };
 }
 
-export function checkSkill(skillDir, helpFor) {
+/**
+ * Checks one skill folder. `requireCliReference` (default true) also demands a `references/cli.md` that mentions
+ * every CLI command; task skills that build on the hub skill's reference are checked for commands and flags only.
+ */
+export function checkSkill(skillDir, helpFor, { requireCliReference = true } = {}) {
   const files = [];
   const walk = (dir) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -164,10 +168,12 @@ export function checkSkill(skillDir, helpFor) {
     errors.push(...result.errors);
     if (path.basename(file) === "cli.md") cliCommands = result.commands;
   }
-  const documented = path.join(skillDir, "references", "cli.md");
-  if (!fs.existsSync(documented)) errors.push(`${path.relative(root, documented)}: missing`);
-  for (const command of helpFor([]).commands) {
-    if (!cliCommands.has(command)) errors.push(`${path.relative(root, documented)}: the CLI has \`moldesk ${command}\` but the reference does not mention it`);
+  if (requireCliReference) {
+    const documented = path.join(skillDir, "references", "cli.md");
+    if (!fs.existsSync(documented)) errors.push(`${path.relative(root, documented)}: missing`);
+    for (const command of helpFor([]).commands) {
+      if (!cliCommands.has(command)) errors.push(`${path.relative(root, documented)}: the CLI has \`moldesk ${command}\` but the reference does not mention it`);
+    }
   }
   return { errors, files: files.length };
 }
@@ -183,10 +189,21 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     console.error(`The CLI is not built (${cli}). Run \`pnpm build\` first.`);
     process.exit(2);
   }
-  const { errors, files } = checkSkill(skill, cliHelp(cli));
+  const helpFor = cliHelp(cli);
+  const { errors, files } = checkSkill(skill, helpFor);
+  let checked = files;
+  // Every other skill folder beside the hub skill: commands and flags only; the hub skill holds the CLI reference.
+  const skillsRoot = path.dirname(skill);
+  for (const entry of fs.readdirSync(skillsRoot, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const dir = path.join(skillsRoot, entry.name);
+    if (!entry.isDirectory() || dir === skill) continue;
+    const result = checkSkill(dir, helpFor, { requireCliReference: false });
+    errors.push(...result.errors);
+    checked += result.files;
+  }
   if (errors.length > 0) {
-    console.error(`${errors.length} problem(s) in the agent skill:\n${errors.map((e) => `  ${e}`).join("\n")}`);
+    console.error(`${errors.length} problem(s) in the agent skills:\n${errors.map((e) => `  ${e}`).join("\n")}`);
     process.exit(1);
   }
-  console.log(`Agent skill OK: every moldesk command and flag in ${files} files exists, and every command is documented.`);
+  console.log(`Agent skills OK: every moldesk command and flag in ${checked} files exists, and every command is documented.`);
 }

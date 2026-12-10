@@ -28,6 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Six task agent skills beside the `moldesk` hub skill, shipped in the same plugin (now version 0.4.0):
+  `moldesk-machine-check` (what this machine can run and what an install costs),
+  `moldesk-structure-report` (fetch/analyze/inspect/view), `moldesk-fold-check` (Boltz-2 then US-align
+  against an experimental structure), `moldesk-ligand-affinity` (Boltz-2 complexes and predicted
+  affinity across a ligand set), `moldesk-design-refold` (ProteinMPNN/LigandMPNN, Boltz-2 refold,
+  comparison with the input backbone) and `moldesk-dock-and-inspect` (DiffDock-L then pose contacts).
+  Each is a single `SKILL.md` that installs and drives the CLI and repeats the hub skill's approval,
+  data-egress and honest-reporting rules. `scripts/check-skill-commands.mjs` now validates every skill
+  folder in the plugin, and the website's agent-skills page lists them.
+
 - RFD4-Proteina (`rfd4-proteina`): protein, binder, enzyme and antibody design from YAML/JSON
   condition specs, Linux/NVIDIA only (CUDA 12 build, BSD-3-Clause code and weights). Generation only:
   no metrics, refolding or reward-guided search. The manifest pins the PyPI wheel, its full

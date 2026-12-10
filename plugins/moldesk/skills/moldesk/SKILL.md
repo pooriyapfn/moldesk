@@ -63,6 +63,21 @@ Add `--json` to `doctor`, `list`, `describe`, `install`, `run`, `view`, `fetch`,
 
 The structure commands print exactly one document on stdout: `{ "schemaVersion": 1, "kind": "moldesk.analysis|inspect|compare|interface|fetch|model", "status": "ok", "result": …, "warnings": […], "provenance": … }`. Errors print `{ "status": "error", "code", "message", "remediation" }` and exit 2 for bad input. Run `moldesk schema <kind>` to see every field instead of guessing. Residues always carry both `authSeqId` and `labelSeqId`; selectors such as `A`, `A:45`, `A:40-60` and `A:52A` use author ids unless `--label` is given.
 
+## Task skills in this plugin
+
+This skill is the hub: the full CLI reference, the model guide and the safety rules live here. The plugin also ships focused task skills, each a single job end to end, that an agent may load instead when the task matches:
+
+| Skill | Job |
+| --- | --- |
+| `moldesk-machine-check` | What can this machine run, and what does an install cost |
+| `moldesk-structure-report` | Fetch or read a structure: chains, sequences, sites, offline 3D report |
+| `moldesk-fold-check` | Predict with Boltz-2, then superpose on an experimental structure |
+| `moldesk-ligand-affinity` | Protein-ligand complexes and predicted affinity for a ligand set |
+| `moldesk-design-refold` | ProteinMPNN/LigandMPNN design → Boltz-2 refold → compare to the backbone |
+| `moldesk-dock-and-inspect` | DiffDock-L docking, then the residues lining each pose |
+
+The task skills repeat only what they need. For anything they do not cover — exact flags, `--json` fields, exit codes, cloud runs, parameter ranges — come back to this skill and its references.
+
 ## Pick a model
 
 | Goal | Model | Input | Runs on |
