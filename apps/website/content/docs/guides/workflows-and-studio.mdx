@@ -1,0 +1,112 @@
+export const metadata = {
+  title: "Build your first workflow with MoleculeDesk",
+  description:
+    "Write a declarative YAML workflow, validate and plan it, approve it in your terminal, run it, and inspect the results in MoleculeDesk Studio.",
+};
+
+# Build your first workflow with MoleculeDesk
+
+A MoleculeDesk workflow is a small YAML file that chains steps together: import a structure, predict one with a model, analyze it. MoleculeDesk validates the file, turns it into a plan with a stable ID, and only runs a plan that a person approved in a terminal. Every run is recorded, its artifacts are hashed, and an interrupted run can be resumed.
+
+This guide runs the offline `import → analyze` example. It needs no GPU, no model install and no network.
+
+## What a workflow looks like
+
+```yaml
+apiVersion: moldesk.ai/v1alpha1
+kind: Workflow
+metadata:
+  name: structure-analysis
+  version: 0.1.0
+spec:
+  inputs:
+    structure:
+      type: structure_file
+      required: true
+  execution:
+    backend: local
+    cache: true
+    max_parallel: 1
+  steps:
+    - id: import
+      uses: moldesk/import-structure@1
+      with:
+        file: ${inputs.structure}
+      outputs:
+        structure: protein_structure
+    - id: analyze
+      uses: moldesk/structure-analysis@1
+      needs: [import]
+      with:
+        structure: ${steps.import.outputs.structure}
+      outputs:
+        report: json
+```
+
+Each step names a versioned operation in `uses`, binds its inputs in `with` to a workflow input or to an earlier step's output, and declares the typed outputs it produces. A step can only read outputs of steps listed in its `needs`.
+
+Run `moldesk workflow schema --json` to get the full JSON Schema and every registered operation with its input and output types.
+
+| Operation | Takes | Produces |
+| --- | --- | --- |
+| `moldesk/import-structure@1` | `file: structure_file` (local PDB or mmCIF) | `structure: protein_structure` |
+| `moldesk/structure-analysis@1` | `structure: protein_structure` | `report: json` |
+| `moldesk/boltz@1` | `sequence: protein_sequence` (single chain) | `structure: protein_structure` |
+
+## Validate and plan
+
+```bash
+git clone https://github.com/pooriyapfn/moldesk.git && cd moldesk
+moldesk workflow validate examples/workflows/structure-analysis.yaml --json
+moldesk workflow plan examples/workflows/structure-analysis.yaml \
+  --input structure=packages/visualizer/test/fixtures/1CRN.pdb --json
+```
+
+`validate` needs only the YAML. It reports each problem with a stable code, the field path and the line and column. `plan` also checks the inputs, hashes the files and resolves where each step runs. Planning never starts a model. Planning the same file with the same inputs always returns the same `planId`.
+
+## Approve in your terminal, then run
+
+```bash
+moldesk workflow approve <planId> --json   # shows the plan and asks you to confirm
+moldesk workflow run <approvalId> --json
+```
+
+Approval needs an interactive terminal, so an agent or a script cannot approve a plan on your behalf. Each `approvalId` can start one run. Submitting it again returns the same run instead of starting a second one.
+
+## Inspect, resume and cancel
+
+```bash
+moldesk workflow status <runId> --json
+moldesk workflow artifacts <runId> --json
+moldesk workflow resume <runId> --json
+moldesk workflow cancel <runId> --json
+```
+
+`artifacts` lists each output with its type, path, size and SHA-256, and checks the hash again before reporting it as verified. `resume` reuses the steps that finished and reruns the rest. Runs and artifacts live under your MoleculeDesk home directory.
+
+## Use Studio
+
+```bash
+moldesk studio --workspace .
+```
+
+Studio is a local page served only on `127.0.0.1`. Open a workflow YAML from your workspace, fix any diagnostics shown beside the draft, fill in the inputs and press **Plan** to see the steps and edges. Studio cannot approve a plan: it shows the `moldesk workflow approve` command to run in your terminal, and you paste the returned `approvalId` back to enable **Run**. While the run goes, Studio streams step events and model log tails, and afterwards it offers artifact downloads and an offline 3D preview of each structure.
+
+## Let your agent write the workflow
+
+With the [MoleculeDesk agent skill](/docs/agent-skills) installed, ask Claude Code or Codex something like:
+
+> Build a MoleculeDesk workflow that analyzes my structure.pdb. Validate and plan it, then tell me how to approve it.
+
+The agent reads the schema, writes the YAML in your project, validates and plans it, and asks you to run `moldesk workflow approve` yourself. Once you hand it the `approvalId`, it runs the workflow and reports the artifacts.
+
+## Predict and analyze with Boltz-2
+
+`examples/workflows/boltz-analysis.yaml` replaces the import step with a Boltz-2 prediction from a protein sequence. It needs a ready local Boltz-2 install (`moldesk install boltz`):
+
+```bash
+moldesk workflow plan examples/workflows/boltz-analysis.yaml \
+  --input sequence=TTCCPSIVARSNFNVCRLPGTPEAICATYTGCIIIPGATCPGDYAN --json
+```
+
+The Boltz-2 step runs locally only. Cloud execution, parallel steps and automatic retries are not part of workflows yet.
