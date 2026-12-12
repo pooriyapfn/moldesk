@@ -1,6 +1,6 @@
 {
   "name": "@moldesk/core",
-  "version": "0.0.9",
+  "version": "0.0.10",
   "description": "Shared engine logic for MoleculeDesk (CLI + desktop)",
   "license": "MIT",
   "type": "module",
