@@ -1,6 +1,6 @@
 # Tool catalog
 
-MoleculeDesk registers **21 tool contracts**. A tool is a CPU or local-process operation with a
+MoleculeDesk registers **22 tool contracts**. A tool is a CPU or local-process operation with a
 shared serializable contract (see [Operation contracts](operation-contracts.md)) and a compiled
 integration (see [Generic tool integrations](generic-tool-integrations.md)). The seven native model
 contracts are separate and are not counted here.
@@ -40,6 +40,7 @@ run executes.
 | `moldesk/interface-score@1` | structure (mmCIF), pae (`.npz`), confidence J, plddt (`.npz`, optional) | `target_chain`, `binder_chain` (required, distinct), `pae_cutoff`=15, `distance_cutoff`=15 | report, artifacts (0..n) | ipsae | none | off |
 | `moldesk/extract-fasta@1` | structure S | — | sequences (`.fa`), report | — | none | off |
 | `moldesk/validate-fasta@1` | sequences F | — | report | — | none | off |
+| `moldesk/assay-ranking@1` | measurements F | `direction` | report | — | none | off |
 | `moldesk/structure-report@1` | structure, scene J (optional) | `color_by`=chain, `label`, `bfactor_is_plddt` | html, report | viewer-bundle | none | off |
 | `moldesk/structure-png@1` | structure, scene J (optional) | `width`=1600, `height`=1200 (128–4096), `representation`, `color_by`, `background`, `show_ligands`, `show_water`, `bfactor_is_plddt` | image (`.png`), report | chromium, viewer-bundle | none | off |
 | `moldesk/fetch-pdb@1` | — | `id` (required), `format`=mmcif, `refresh` | structure, provenance, report | — | **public read** | off |

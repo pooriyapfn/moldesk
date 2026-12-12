@@ -7,6 +7,7 @@ import { companionOverlay } from "../companion-overlay.js";
 import { collectGlobOutputs } from "../outputs.js";
 import { bindcraft2Operation } from "./operation.js";
 import { describeBindCraft2Visualization } from "./visualization.js";
+import { validateCampaignResults } from "./results.js";
 
 const MODALITIES = ["binder", "peptide", "cyclic_peptide", "VHH", "ARP"];
 const RESOLVED = "moldesk-campaign.json";
@@ -233,6 +234,13 @@ for filename in sys.argv[2:]:
 print(json.dumps({'attempted': int(attempted), 'accepted': int(accepted), 'requested': campaign['number_of_final_designs'], 'budget': campaign['max_trajectories'], 'budgetExhausted': attempted == campaign['max_trajectories'], 'goalReached': accepted >= campaign['number_of_final_designs']}))
 `;
 
+function finishCollection(context: RunContext, collected: ReturnType<typeof collectGlobOutputs>, summary: { accepted: number }) {
+  if (!object(summary) || !Number.isSafeInteger(summary.accepted) || summary.accepted < 0) fail("Invalid accepted design count.", "INVALID_RUN_OUTPUT");
+  if (summary.accepted > 0 && !collected.some((o) => o.id === "accepted_structures")) fail("Accepted designs have no structures.", "INVALID_RUN_OUTPUT");
+  fs.writeFileSync(path.join(context.outputDir, SUMMARY), `${JSON.stringify(summary, null, 2)}\n`, { flag: "wx" });
+  return collectGlobOutputs(context.outputDir, OUTPUTS);
+}
+
 export const bindcraft2Adapter: ModelAdapterDefinition = {
   modelName: "bindcraft2",
   operation: bindcraft2Operation,
@@ -279,17 +287,20 @@ export const bindcraft2Adapter: ModelAdapterDefinition = {
       const text = fs.readFileSync(output.path, "utf8");
       if (!/^data_\S+/m.test(text) || !text.includes("_atom_site.")) fail(`Invalid mmCIF output: ${output.path}.`, "INVALID_RUN_OUTPUT");
     }
+    let summary: { accepted: number };
+    if (!context.runtimeExecutable) {
+      // Cloud run: results were collected on a machine with no BindCraft2 runtime, so validate in TypeScript.
+      try { summary = validateCampaignResults(context.outputDir, RESOLVED, structures.map((s) => s.path)); }
+      catch (error) { fail(`Invalid BindCraft2 campaign results: ${error instanceof Error ? error.message : String(error)}.`, "INVALID_RUN_OUTPUT"); }
+      return finishCollection(context, collected, summary);
+    }
     const result = await (context.runner ?? runCommand)(context.runtimeExecutable, ["-c", RESULT_PROBE, context.outputDir, ...structures.map((s) => s.path)], {
       cwd: context.outputDir, timeoutMs: 60_000,
       env: { ...process.env, ...environment(context.modelDir, context.assetsDir, path.join(path.dirname(context.outputDir), "cache")) },
     });
     if (result.code !== 0) fail(`Invalid BindCraft2 campaign results: ${result.stderr.slice(-1000)}.`, "INVALID_RUN_OUTPUT");
-    let summary: { accepted: number };
     try { summary = JSON.parse(result.stdout); } catch { fail("BindCraft2 result parser returned invalid JSON.", "INVALID_RUN_OUTPUT"); }
-    if (!object(summary) || !Number.isSafeInteger(summary.accepted) || summary.accepted < 0) fail("Invalid accepted design count.", "INVALID_RUN_OUTPUT");
-    if (summary.accepted > 0 && !collected.some((o) => o.id === "accepted_structures")) fail("Accepted designs have no structures.", "INVALID_RUN_OUTPUT");
-    fs.writeFileSync(path.join(context.outputDir, SUMMARY), `${JSON.stringify(summary, null, 2)}\n`, { flag: "wx" });
-    return collectGlobOutputs(context.outputDir, OUTPUTS);
+    return finishCollection(context, collected, summary);
   },
   async describeVisualization(context, outputs) { return describeBindCraft2Visualization(context.inputPath, outputs); },
   async verifyInstallation(context: InstallContext) {

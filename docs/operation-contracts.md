@@ -204,4 +204,4 @@ fingerprints are unchanged. A tool contract may declare:
 
 The full catalog is in [Tool catalog](tool-catalog.md) and the integration recipe in
 [Generic tool integrations](generic-tool-integrations.md). The default operation registry now holds 28
-contracts: seven native models and 21 tools.
+contracts: seven native models and 22 tools.

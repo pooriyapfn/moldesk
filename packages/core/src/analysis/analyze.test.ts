@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { validateEnvelope } from "../schemas/envelope.js";
 import { analyzeStructureFile } from "./analyze.js";
 import { MOLSTAR_VERSION } from "./molstar-model.js";
@@ -252,6 +252,19 @@ describe("bad input", () => {
     ["truncated PDB header only", () => write("t.pdb", PDB.slice(0, PDB.indexOf("ATOM"))), "STRUCTURE_PARSE_FAILED"],
   ])("rejects %s", async (_name, make, code) => {
     await fails(analyzeStructureFile(make()), code);
+  });
+
+  it("writes nothing to stdout while rejecting a malformed mmCIF", async () => {
+    const spy = vi.spyOn(process.stdout, "write");
+    const log = vi.spyOn(console, "log");
+    try {
+      await fails(analyzeStructureFile(write("junk.cif", "not a molecule\n")), "STRUCTURE_PARSE_FAILED");
+      expect(spy).not.toHaveBeenCalled();
+      expect(log).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+      log.mockRestore();
+    }
   });
 
   it("rejects an oversize file before reading it", async () => {

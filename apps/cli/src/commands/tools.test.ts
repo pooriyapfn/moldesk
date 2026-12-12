@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -38,11 +39,26 @@ async function run(...args: string[]) {
 }
 
 describe("moldesk tools", () => {
-  it("lists all 21 tools as JSON without resolving any dependency", async () => {
+  it("prints exactly one JSON document and exits nonzero for a malformed mmCIF", () => {
+    const bad = path.join(home, "malformed.cif");
+    fs.writeFileSync(bad, "not a molecule\n");
+    const entry = path.resolve(import.meta.dirname, "../index.ts");
+    const r = spawnSync(
+      process.execPath,
+      ["--import", "tsx", entry, "tools", "run", "moldesk/import-structure@1", "--output", path.join(home, "o"), "--json", "--input", `file=${bad}`],
+      { encoding: "utf8", env: { ...process.env, MOLDESK_HOME: home }, cwd: path.resolve(import.meta.dirname, "../..") },
+    );
+    expect(r.status).not.toBe(0);
+    const doc = JSON.parse(r.stdout) as { status: string; code: string; details: { causeCode: string } };
+    expect(doc).toMatchObject({ status: "error", code: "TOOL_EXECUTION_FAILED" });
+    expect(doc.details.causeCode).toBe("STRUCTURE_PARSE_FAILED");
+  }, 60_000);
+
+  it("lists all 22 tools as JSON without resolving any dependency", async () => {
     await run("list", "--json");
     const doc = JSON.parse(out[0]!) as { kind: string; tools: Array<{ id: string; dependencies: string[]; effects: { network: string } }> };
     expect(doc.kind).toBe("moldesk.tool-catalog");
-    expect(doc.tools).toHaveLength(21);
+    expect(doc.tools).toHaveLength(22);
     expect(doc.tools.find((t) => t.id === "moldesk/structure-png@1")!.dependencies).toEqual(["chromium", "viewer-bundle"]);
     expect(doc.tools.find((t) => t.id === "moldesk/fetch-pdb@1")!.effects.network).toBe("public-read");
   });

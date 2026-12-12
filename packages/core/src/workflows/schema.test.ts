@@ -60,7 +60,7 @@ describe("workflow examples", () => {
   it("exposes the same ports through discovery", () => {
     const catalog = workflowOperationCatalog();
     expect(catalog.slice(0, 3).map((operation) => operation.uses)).toEqual(WORKFLOW_OPERATION_IDS);
-    expect(catalog).toHaveLength(3 + 19 + 7);
+    expect(catalog).toHaveLength(3 + 20 + 7);
     for (const operation of catalog.slice(0, 3)) {
       expect(operation.backend).toBe("local");
       expect(operation.inputs!.length).toBeGreaterThan(0);

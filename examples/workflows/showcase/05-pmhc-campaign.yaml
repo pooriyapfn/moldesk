@@ -1,0 +1,48 @@
+# Screen one candidate per invocation with matched Boltz jobs. Use a supplied candidate, or
+# first run stages/design-pmhc.yaml and select an emitted candidate. Bind the same candidate in
+# all three jobs. Report verified outputs by condition and keep assay data separate.
+apiVersion: moldesk.ai/v1alpha2
+kind: Workflow
+metadata:
+  name: pmhc-campaign
+  version: 0.1.0
+spec:
+  inputs:
+    mutant:
+      value: { kind: file, semantic: model_input, formats: [.yaml, .yml] }
+    wild_type:
+      value: { kind: file, semantic: model_input, formats: [.yaml, .yml] }
+    peptide_free:
+      value: { kind: file, semantic: model_input, formats: [.yaml, .yml] }
+  execution:
+    backend: local
+    cache: false
+    max_parallel: 1
+  steps:
+    - id: mutant
+      uses: moldesk/model/boltz@1
+      with:
+        input: ${inputs.mutant}
+      parameters:
+        diffusion_samples: "1"
+        sampling_steps: "50"
+        recycling_steps: "1"
+        seed: "101"
+    - id: wild-type
+      uses: moldesk/model/boltz@1
+      with:
+        input: ${inputs.wild_type}
+      parameters:
+        diffusion_samples: "1"
+        sampling_steps: "50"
+        recycling_steps: "1"
+        seed: "101"
+    - id: peptide-free
+      uses: moldesk/model/boltz@1
+      with:
+        input: ${inputs.peptide_free}
+      parameters:
+        diffusion_samples: "1"
+        sampling_steps: "50"
+        recycling_steps: "1"
+        seed: "101"

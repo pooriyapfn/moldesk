@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { COMPILED_TOOL_DEFINITIONS, getDefaultToolRegistry } from "./catalog.js";
 
 const EXPECTED = [
+  "moldesk/assay-ranking@1",
   "moldesk/comparison-report@1",
   "moldesk/extract-fasta@1",
   "moldesk/fetch-afdb@1",
@@ -26,12 +27,12 @@ const EXPECTED = [
 ];
 
 describe("compiled tool catalog", () => {
-  it("registers exactly the 21 approved contracts with unique handlers", () => {
+  it("registers exactly the 22 approved contracts with unique handlers", () => {
     const ids = getDefaultToolRegistry().list().map((d) => d.contract.id).sort();
     expect(ids).toEqual(EXPECTED);
-    expect(COMPILED_TOOL_DEFINITIONS).toHaveLength(21);
+    expect(COMPILED_TOOL_DEFINITIONS).toHaveLength(22);
     const handlers = COMPILED_TOOL_DEFINITIONS.map((d) => (d.contract.execution as { handler: string }).handler);
-    expect(new Set(handlers).size).toBe(21);
+    expect(new Set(handlers).size).toBe(22);
   });
 
   it("every new definition declares implementation 1.0.0, a report schema (except legacy) and a resolvable dependency set", () => {

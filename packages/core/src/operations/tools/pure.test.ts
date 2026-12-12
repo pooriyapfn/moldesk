@@ -110,3 +110,24 @@ describe("pure Stage 2 tools", () => {
     expect(reportOf(read("report")).kind).toBe("moldesk.tool-report");
   });
 });
+
+describe("assay-ranking tool", () => {
+  const csv = "candidate,value\nA,5\nB,5\nC,1\nD,\nE,NA\nC,3\n";
+
+  it("ranks synthetic measurements with ties and missing data through the tool runner", async () => {
+    const { read } = await run("moldesk/assay-ranking@1", { measurements: { name: "assay.csv", text: csv } });
+    const report = reportOf(read("report"));
+    const data = report.data as { rankedCount: number; missingCount: number; candidates: { candidate: string; rank: number | null; tied: boolean }[] };
+    expect(data.candidates.map((c) => [c.candidate, c.rank, c.tied])).toEqual([
+      ["A", 1, true], ["B", 1, true], ["C", 3, false], ["D", null, false], ["E", null, false],
+    ]);
+    expect(report.warnings.map((w) => w.code)).toEqual(["MISSING_MEASUREMENTS"]);
+  });
+
+  it("honors direction=lower-better", async () => {
+    const { read } = await run("moldesk/assay-ranking@1", { measurements: { name: "assay.csv", text: csv } }, { direction: "lower-better" });
+    const data = reportOf(read("report")).data as { candidates: { candidate: string }[] };
+    expect(data.candidates[0]!.candidate).toBe("C");
+  });
+});
+

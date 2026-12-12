@@ -1,0 +1,23 @@
+# Rank candidates from measured assay data. Input is a CSV with `candidate` and `value` columns;
+# several rows per candidate are replicates, and blank, NA or NaN values are missing. Ties share a
+# rank and candidates with no measurement are reported unranked. Model confidence is never used.
+apiVersion: moldesk.ai/v1alpha2
+kind: Workflow
+metadata:
+  name: rank-assay
+  version: 0.1.0
+spec:
+  inputs:
+    measurements:
+      value: { kind: file, semantic: table, formats: [.csv] }
+  execution:
+    backend: local
+    cache: false
+    max_parallel: 1
+  steps:
+    - id: rank
+      uses: moldesk/assay-ranking@1
+      with:
+        measurements: ${inputs.measurements}
+      parameters:
+        direction: "higher-better"

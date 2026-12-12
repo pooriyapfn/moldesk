@@ -1,0 +1,26 @@
+# Compare chain A of a selected, verified fold against chain A of the reference.
+apiVersion: moldesk.ai/v1alpha2
+kind: Workflow
+metadata:
+  name: compare-fold
+  version: 0.1.0
+spec:
+  inputs:
+    prediction:
+      value: { kind: file, semantic: structure, formats: [.pdb, .ent, .cif, .mmcif] }
+    reference:
+      value: { kind: file, semantic: structure, formats: [.pdb, .ent, .cif, .mmcif] }
+  execution:
+    backend: local
+    cache: false
+    max_parallel: 1
+  steps:
+    - id: overlay
+      uses: moldesk/comparison-report@1
+      with:
+        a: ${inputs.prediction}
+        b: ${inputs.reference}
+      parameters:
+        chain_a: "A"
+        chain_b: "A"
+        deviation_threshold: "2"

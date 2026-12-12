@@ -28,6 +28,7 @@ import { structurePngTool } from "./structure-png/index.js";
 import { structureReportTool } from "./structure-report/index.js";
 import { structureCompareTool } from "./structure-compare/index.js";
 import { structureInspectTool } from "./structure-inspect/index.js";
+import { assayRankingTool } from "./assay-ranking/index.js";
 import { validateFastaTool } from "./validate-fasta/index.js";
 import { fetchAfdbTool } from "./fetch-afdb/index.js";
 import { fetchPdbTool } from "./fetch-pdb/index.js";
@@ -41,6 +42,7 @@ export const COMPILED_TOOL_DEFINITIONS: readonly ToolDefinition[] = Object.freez
   structureInspectTool,
   extractFastaTool,
   validateFastaTool,
+  assayRankingTool,
   metricRadiusOfGyrationTool,
   metricCenterOfMassTool,
   metricBoundingBoxTool,

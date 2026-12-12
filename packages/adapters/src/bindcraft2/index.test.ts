@@ -142,6 +142,15 @@ describe("BindCraft2 manifest", () => {
     expect(manifest.license).toBe("BindCraft2 Source-Available License (Hosting-Restricted)");
     expect(manifest.adapterVerification).toBeUndefined();
   });
+  it("declares a digest-pinned cloud block restricted to 40 GB+ Ampere, Ada and Hopper GPUs", () => {
+    const cloud = manifest.cloud!;
+    expect(cloud.platform).toBe("linux-x64");
+    expect(cloud.images.gpu).toMatch(/@sha256:[0-9a-f]{64}$/);
+    expect(cloud.minVramGb).toBeGreaterThanOrEqual(40);
+    expect(cloud.gpuAllowList!.length).toBeGreaterThan(0);
+    // The manifest assets (5.6 GB archive) must fit on the container disk, with the environment on top.
+    expect(cloud.ephemeralDiskGb * 1024 ** 3).toBeGreaterThan(5_587_968_000 + 20_000_000_000);
+  });
   it("pins source, full dependency closure, binary accelerator artifacts and official archive", () => {
     expect(manifest.source?.revision).toMatch(/^[0-9a-f]{40}$/);
     const runtime = manifest.runtimes[0]!;
@@ -222,3 +231,56 @@ describe("BindCraft2 validateInput companion overlay", () => {
     await expect(adapter.validateInput(context.inputPath, { companionInputs: [first, first] })).rejects.toBeDefined();
   });
 });
+
+describe("BindCraft2 cloud result validation (TypeScript, no local runtime)", () => {
+  const CIF = "data_x\nloop_\n_atom_site.id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n1 1.0 2.0 3.0\n2 4.0 5.0 6.0\n#\n";
+  const cloud = () => { context.runtimeExecutable = ""; };
+  it("accepts finite zero-design results and parses quoted CSV fields", async () => {
+    results(); cloud();
+    const collected = await adapter.collectOutputs(context);
+    expect(collected.some((o) => o.id === "accepted_structures")).toBe(false);
+    expect(JSON.parse(fs.readFileSync(path.join(context.outputDir, "moldesk-summary.json"), "utf8"))).toMatchObject({ attempted: 2, accepted: 0, budgetExhausted: true, goalReached: false });
+  });
+  it("accepts a ranked design with its structure and gives the same summary as the Python probe", async () => {
+    const accept = () => {
+      results(1, 1);
+      output("3_Ranked/!_Ranked.csv", "design,rank\nx,1\n");
+      output("3_Ranked/x_model1.cif", CIF);
+      output("1_Trajectories/!_Trajectories.csv", "design,trajectory\nx,1\n");
+    };
+    accept(); cloud();
+    await adapter.collectOutputs(context);
+    const ts = fs.readFileSync(path.join(context.outputDir, "moldesk-summary.json"), "utf8");
+    fs.rmSync(path.join(context.outputDir, "moldesk-summary.json"));
+    if (hasPython) {
+      context.runtimeExecutable = "python3";
+      // Python needs biotite for structure checks; compare on the counts only when it is importable.
+      const biotite = spawnSync("python3", ["-c", "import biotite"]).status === 0;
+      if (biotite) {
+        await adapter.collectOutputs(context);
+        expect(fs.readFileSync(path.join(context.outputDir, "moldesk-summary.json"), "utf8")).toBe(ts);
+      }
+    }
+    expect(JSON.parse(ts)).toMatchObject({ attempted: 1, accepted: 1, requested: 1, budget: 2, goalReached: true });
+  });
+  it.each(["missing metadata", "invalid metadata", "malformed csv", "over budget", "early stop", "missing accepted structure", "symlink ranked output", "non-finite coordinate", "accepted without ranked table", "duplicate ranks", "unsafe design name"])("rejects %s", async (kind) => {
+    results(); cloud();
+    if (kind === "missing metadata") fs.unlinkSync(path.join(context.outputDir, "campaign_metadata.json"));
+    if (kind === "invalid metadata") output("campaign_metadata.json", "[]");
+    if (kind === "malformed csv") output("1_Trajectories/!_Trajectories.csv", "design,trajectory\nx,1,extra\n");
+    if (kind === "over budget") results(0, 3);
+    if (kind === "early stop") { results(0, 1); output("1_Trajectories/!_Trajectories.csv", "design,trajectory\nx,1\n"); }
+    if (kind === "missing accepted structure") { results(1); output("3_Ranked/!_Ranked.csv", "design,rank\nx,1\n"); }
+    if (kind === "symlink ranked output") { fs.mkdirSync(path.join(context.outputDir, "3_Ranked")); fs.symlinkSync(input, path.join(context.outputDir, "3_Ranked/!_Ranked.csv")); }
+    if (kind === "non-finite coordinate") {
+      results(1, 1); output("3_Ranked/!_Ranked.csv", "design,rank\nx,1\n"); output("3_Ranked/x_model1.cif", CIF.replace("1.0 2.0 3.0", "nan 2.0 3.0"));
+      output("1_Trajectories/!_Trajectories.csv", "design,trajectory\nx,1\n");
+    }
+    if (kind === "accepted without ranked table") results(1, 1);
+    if (kind === "duplicate ranks") { results(2, 2); output("3_Ranked/!_Ranked.csv", "design,rank\nx,1\nx,2\n"); output("3_Ranked/x_model1.cif", CIF); }
+    if (kind === "unsafe design name") { results(1, 1); output("3_Ranked/!_Ranked.csv", "design,rank\n../x,1\n"); output("1_Trajectories/!_Trajectories.csv", "design,trajectory\nx,1\n"); }
+    await expect(adapter.collectOutputs(context)).rejects.toBeDefined();
+    expect(fs.existsSync(path.join(context.outputDir, "moldesk-summary.json"))).toBe(false);
+  });
+});
+

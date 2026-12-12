@@ -70,6 +70,21 @@ function parseFailed(message: string): MoldeskError {
   });
 }
 
+/**
+ * Mol*'s CIF tokenizer calls console.log on malformed input, which would corrupt the single
+ * JSON document the CLI writes to stdout. Divert console.log while parsing and discard it;
+ * the parser's own error message is still returned in the parse result.
+ */
+async function withoutConsoleLog<T>(run: () => Promise<T>): Promise<T> {
+  const original = console.log;
+  console.log = () => {};
+  try {
+    return await run();
+  } finally {
+    console.log = original;
+  }
+}
+
 const ENTITY_TYPES = new Set(["polymer", "non-polymer", "branched", "water"]);
 
 export async function parseStructure(input: StructureInput): Promise<ParsedStructure> {
@@ -94,11 +109,11 @@ export async function parseStructure(input: StructureInput): Promise<ParsedStruc
   let trajectory;
   try {
     if (input.format === "pdb") {
-      const parsed = await parsePDB(input.text, input.path).run();
+      const parsed = await withoutConsoleLog(() => parsePDB(input.text, input.path).run());
       if (parsed.isError) throw parseFailed(parsed.message);
       trajectory = await trajectoryFromPDB(parsed.result).run();
     } else {
-      const parsed = await CIF.parse(input.text).run();
+      const parsed = await withoutConsoleLog(() => CIF.parse(input.text).run());
       if (parsed.isError) throw parseFailed(parsed.message);
       block = parsed.result.blocks[0];
       if (!block) throw parseFailed("No data block found.");

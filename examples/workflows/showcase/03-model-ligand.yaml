@@ -1,0 +1,24 @@
+# The OpenDDE JSON declares a companion SDF with a FILE_ reference. Select the verified mmCIF
+# and run stages/export-ligand-png.yaml to inspect it and export the PNG.
+apiVersion: moldesk.ai/v1alpha2
+kind: Workflow
+metadata:
+  name: model-ligand
+  version: 0.1.0
+spec:
+  inputs:
+    job:
+      value: { kind: file, semantic: model_input, formats: [.json] }
+  execution:
+    backend: local
+    cache: false
+    max_parallel: 1
+  steps:
+    - id: model
+      uses: moldesk/model/opendde@1
+      with:
+        input: ${inputs.job}
+      parameters:
+        samples: "1"
+        seed: "101"
+        use_msa: "false"

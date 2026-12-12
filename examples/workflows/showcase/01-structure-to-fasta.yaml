@@ -1,0 +1,34 @@
+# Report chain and coordinate coverage, then extract and validate polymer sequences.
+apiVersion: moldesk.ai/v1alpha2
+kind: Workflow
+metadata:
+  name: structure-to-fasta
+  version: 0.1.0
+spec:
+  inputs:
+    structure:
+      value: { kind: file, semantic: structure, formats: [.pdb, .ent, .cif, .mmcif] }
+  execution:
+    backend: local
+    cache: false
+    max_parallel: 1
+  steps:
+    - id: import
+      uses: moldesk/import-structure@1
+      with:
+        file: ${inputs.structure}
+    - id: analyze
+      uses: moldesk/structure-analysis@2
+      needs: [import]
+      with:
+        structure: ${steps.import.outputs.structure}
+    - id: extract
+      uses: moldesk/extract-fasta@1
+      needs: [import]
+      with:
+        structure: ${steps.import.outputs.structure}
+    - id: validate
+      uses: moldesk/validate-fasta@1
+      needs: [extract]
+      with:
+        sequences: ${steps.extract.outputs.sequences}

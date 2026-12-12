@@ -16,7 +16,7 @@ describe("workflow operation catalog", () => {
     expect(ids.slice(0, 3)).toEqual([...WORKFLOW_OPERATION_IDS]);
     const native = ids.slice(3);
     expect(native.filter((id) => id.startsWith("moldesk/model/"))).toHaveLength(7);
-    expect(native.filter((id) => !id.startsWith("moldesk/model/"))).toHaveLength(19);
+    expect(native.filter((id) => !id.startsWith("moldesk/model/"))).toHaveLength(20);
     expect(native).toEqual([...native].sort());
     expect(new Set(ids).size).toBe(ids.length);
     expect(ids).not.toContain("moldesk/model/boltz@2");

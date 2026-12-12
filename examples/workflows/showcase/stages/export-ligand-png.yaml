@@ -1,0 +1,29 @@
+# Inspect the selected complex and render it using the local Chrome/Chromium installation.
+apiVersion: moldesk.ai/v1alpha2
+kind: Workflow
+metadata:
+  name: export-ligand-png
+  version: 0.1.0
+spec:
+  inputs:
+    structure:
+      value: { kind: file, semantic: structure, formats: [.pdb, .cif, .mmcif] }
+  execution:
+    backend: local
+    cache: false
+    max_parallel: 1
+  steps:
+    - id: analyze
+      uses: moldesk/structure-analysis@2
+      with:
+        structure: ${inputs.structure}
+    - id: render
+      uses: moldesk/structure-png@1
+      with:
+        structure: ${inputs.structure}
+      parameters:
+        width: "1200"
+        height: "900"
+        representation: "cartoon"
+        background: "white"
+        show_ligands: "true"

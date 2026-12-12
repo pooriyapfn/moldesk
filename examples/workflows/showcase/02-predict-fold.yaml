@@ -1,0 +1,23 @@
+# Predict one structure from a Boltz job. Select the verified mmCIF and run stages/compare-fold.yaml
+# with the experimental reference. The same comparison stage can accept a committed prediction.
+apiVersion: moldesk.ai/v1alpha2
+kind: Workflow
+metadata:
+  name: predict-fold
+  version: 0.1.0
+spec:
+  inputs:
+    job:
+      value: { kind: file, semantic: model_input, formats: [.yaml, .yml, .fasta] }
+  execution:
+    backend: local
+    cache: false
+    max_parallel: 1
+  steps:
+    - id: predict
+      uses: moldesk/model/boltz@1
+      with:
+        input: ${inputs.job}
+      parameters:
+        diffusion_samples: "1"
+        seed: "101"

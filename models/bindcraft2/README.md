@@ -173,3 +173,13 @@ Reviewed against the upstream license text on 2026-10-11 (this is not legal advi
   association, and do not use it for a modified version or hosted service.
 - AlphaFold parameters are CC BY 4.0 and ProteinMPNN/HyperMPNN weights are MIT;
   keep their attribution when redistributing.
+
+## Cloud (Runpod), not yet validated
+
+The manifest declares a provisional `cloud` block so a campaign can run on a GPU you rent in
+your own Runpod account (`moldesk run bindcraft2 campaign.json --compute runpod --accept-file-upload`).
+MoleculeDesk does not host or offer BindCraft2 as a service; the license above still applies to you.
+Target and scaffold files referenced by the campaign are uploaded to your Pod. Sizes (40 GB VRAM,
+80 GB disk) are estimates until a live run records `compute.usage`. Result validation for cloud runs
+is a TypeScript port of the local probe (`bindcraft2/results.ts`); the two enforce the same rules.
+
