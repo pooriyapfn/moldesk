@@ -97,3 +97,11 @@ test("checkSkill also requires cli.md to document every command", () => {
   fs.writeFileSync(path.join(dir, "references", "cli.md"), "## `moldesk run`\n\n## `moldesk view`\n\n## `moldesk cloud connect`\n");
   assert.deepEqual(checkSkill(dir, helpFor).errors, []);
 });
+
+test("checkSkill without requireCliReference checks commands and flags only", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "task-skill-check-"));
+  fs.writeFileSync(path.join(dir, "SKILL.md"), "Use `moldesk run m i --output ./out`.");
+  assert.deepEqual(checkSkill(dir, helpFor, { requireCliReference: false }).errors, []);
+  fs.writeFileSync(path.join(dir, "SKILL.md"), "Use `moldesk run m i --nope`.");
+  assert.equal(checkSkill(dir, helpFor, { requireCliReference: false }).errors.length, 1);
+});

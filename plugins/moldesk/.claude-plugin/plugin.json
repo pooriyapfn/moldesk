@@ -1,7 +1,7 @@
 {
   "name": "moldesk",
-  "version": "0.3.0",
-  "description": "Install and run molecular AI models; prepare binder predictions, score modeled interfaces with ipSAE, and analyze molecular structures with MoleculeDesk.",
+  "version": "0.4.0",
+  "description": "Install and run molecular AI models; seven skills covering machine checks, structure reports, fold checks, ligand affinity, sequence design, docking and interface scoring with MoleculeDesk.",
   "author": {
     "name": "MoleculeDesk"
   },
