@@ -9,7 +9,7 @@ import { MoldeskError } from "../errors.js";
  * See packages/core/scripts/build-worker.mjs.
  */
 export const RELEASED_WORKER_BUNDLE: WorkerBundle | undefined = {
-  url: "https://github.com/pooriyapfn/moldesk/releases/download/v0.0.10/worker.tar",
+  url: "https://github.com/pooriyapfn/moldesk/releases/download/v0.0.11/worker.tar",
   sha256: "8d3974f3d48f88cc7a323bbf184fed6dee0007fcff61532aa69f9b45076b5714",
 };
 

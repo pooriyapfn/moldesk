@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.0.11] - 2026-12-13
+
+### Changed
+
+- Updated Studio page title and heading (`apps/cli/src/studio/page.ts`), website home page, terminal demo, and `scripts/pack-verify.mjs` from `"MoleDesk"` to `"MoleculeDesk"`.
+- Added the `Build your first workflow` guide (`apps/website/content/docs/guides/workflows-and-studio.mdx`), linked from docs nav, blog, README, and home page, plus a `moldesk workflow` section in `apps/website/content/docs/cli-usage.mdx`.
+
 ## [0.0.10] - 2026-12-12
 
 ### Added

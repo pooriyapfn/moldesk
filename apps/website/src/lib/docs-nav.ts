@@ -48,6 +48,7 @@ export const docsNav: DocNavSection[] = [
     title: "Guides",
     items: [
       { title: "Run Boltz-2 locally", slug: "guides/run-boltz-locally" },
+      { title: "Build your first workflow", slug: "guides/workflows-and-studio" },
       { title: "Molecular AI on Apple Silicon", slug: "guides/apple-silicon" },
       {
         title: "Runpod cloud execution",
