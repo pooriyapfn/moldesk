@@ -4,12 +4,12 @@ import { ENVELOPE_SCHEMA_VERSION, type AnalysisEnvelope } from "../schemas/envel
 import { parseSelector, type Selector } from "../schemas/selector.js";
 import { VERSION } from "../version.js";
 import { chainType, NO_CONFIDENCE_WARNING, residueId, round, summarizeResidue, type ResidueId, type ResidueSummary } from "./analyze.js";
-import { resolveConfidence } from "./confidence.js";
+import { resolveConfidence, type ConfidenceDiscovery } from "./confidence.js";
 import { MOLSTAR_VERSION, parseStructure, type ParsedChain, type ParsedResidue, type ParsedStructure } from "./molstar-model.js";
 import { readStructureInput } from "./structure-input.js";
 
 export const DEFAULT_INSPECT_RADIUS = 5;
-const MAX_INSPECT_RADIUS = 30;
+export const MAX_INSPECT_RADIUS = 30;
 /** Mol* keeps coordinates as float32, so a neighbour exactly at the radius can measure ~1e-5 Å beyond it. */
 const RADIUS_TOLERANCE = 1e-4;
 
@@ -43,6 +43,7 @@ export interface InspectOptions {
   /** Interpret the selector's chain and residue numbers as label ids instead of auth ids. */
   label?: boolean;
   bfactorIsPlddt?: boolean;
+  confidenceDiscovery?: ConfidenceDiscovery;
 }
 
 function usage(message: string): MoldeskError {

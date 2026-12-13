@@ -1,5 +1,7 @@
 import type { ModelAdapterDefinition } from "./index.js";
 import type { ModelManifestV1 } from "@moldesk/registry";
+import { validateModelOperationMetadata } from "./operation-contract.js";
+import { validateModelOperationRuntime } from "./operation-runtime.js";
 import { proteinmpnnAdapter } from "./proteinmpnn/index.js";
 import { ligandmpnnAdapter } from "./ligandmpnn/index.js";
 import { boltzAdapter } from "./boltz/index.js";
@@ -34,7 +36,7 @@ export function validateAdapterCatalog(
   const errors: string[] = [];
 
   for (const manifest of manifests) {
-    if (manifest.status === "available" && !(manifest.name in catalog)) {
+    if (manifest.status === "available" && !Object.hasOwn(catalog, manifest.name)) {
       errors.push(`Available model "${manifest.name}" has no compiled adapter registration.`);
     }
   }
@@ -43,7 +45,19 @@ export function validateAdapterCatalog(
     if (adapter.modelName !== name) {
       errors.push(`Adapter catalog key "${name}" does not match adapter.modelName "${adapter.modelName}".`);
     }
+    if (adapter.operation === undefined) {
+      errors.push(`Adapter "${name}" has no operation metadata; add operation.ts and set adapter.operation.`);
+    } else {
+      errors.push(
+        ...validateModelOperationMetadata(adapter.operation, {
+          modelName: adapter.modelName,
+          params: adapter.params ?? [],
+          hasDefaultResolver: typeof adapter.resolveParamDefaults === "function",
+        }),
+      );
+    }
+    if (adapter.operationRuntime !== undefined) errors.push(...validateModelOperationRuntime(adapter));
   }
 
-  return errors;
+  return errors.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }

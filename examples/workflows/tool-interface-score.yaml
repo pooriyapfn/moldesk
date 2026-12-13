@@ -1,0 +1,44 @@
+# Score a modeled two-protein interface with ipSAE from three explicitly declared files: the mmCIF
+# prediction, its PAE array and its confidence JSON. The files are a user-declared association (the
+# report records "explicit-inputs"); nothing is discovered next to them. Needs the managed ipSAE
+# installation (`moldesk install ipsae`). Native Boltz output collections are many-valued and cannot
+# feed these scalar inputs, so supply the prediction files you chose. ipSAE rates a modeled interface; it
+# is not a measured affinity.
+apiVersion: moldesk.ai/v1alpha2
+kind: Workflow
+metadata:
+  name: tool-interface-score
+  version: 0.1.0
+spec:
+  inputs:
+    prediction:
+      value:
+        kind: file
+        semantic: structure
+        formats: [.cif, .mmcif]
+    pae:
+      value:
+        kind: file
+        semantic: array
+        formats: [.npz]
+    confidence:
+      value:
+        kind: file
+        semantic: json
+        formats: [.json]
+  execution:
+    backend: local
+    cache: false
+    max_parallel: 1
+  steps:
+    - id: score
+      uses: moldesk/interface-score@1
+      with:
+        structure: ${inputs.prediction}
+        pae: ${inputs.pae}
+        confidence: ${inputs.confidence}
+      parameters:
+        target_chain: "A"
+        binder_chain: "B"
+        pae_cutoff: "15"
+        distance_cutoff: "15"

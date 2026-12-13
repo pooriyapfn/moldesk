@@ -1,0 +1,41 @@
+# Fetch public data at execution time, then analyze it. Both fetch steps read from a fixed public
+# source (RCSB PDB, UniProt). Approval shows the source, identifier and format; the actual bytes and
+# their hashes are not known until the step runs, and each fresh run records what was retrieved.
+apiVersion: moldesk.ai/v1alpha2
+kind: Workflow
+metadata:
+  name: tool-fetch
+  version: 0.1.0
+spec:
+  inputs: {}
+  execution:
+    backend: local
+    cache: false
+    max_parallel: 1
+  steps:
+    - id: pdb
+      uses: moldesk/fetch-pdb@1
+      with: {}
+      parameters:
+        id: "1CRN"
+        format: "mmcif"
+    - id: import
+      uses: moldesk/import-structure@1
+      needs: [pdb]
+      with:
+        file: ${steps.pdb.outputs.structure}
+    - id: radius
+      uses: moldesk/metric-radius-of-gyration@1
+      needs: [import]
+      with:
+        structure: ${steps.import.outputs.structure}
+    - id: uniprot
+      uses: moldesk/fetch-uniprot@1
+      with: {}
+      parameters:
+        id: "P01542"
+    - id: check
+      uses: moldesk/validate-fasta@1
+      needs: [uniprot]
+      with:
+        sequences: ${steps.uniprot.outputs.sequences}

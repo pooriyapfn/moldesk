@@ -1,0 +1,43 @@
+# Superpose two structures with US-align (B scored against A), then write the offline overlay report.
+# Needs the managed US-align installation: `moldesk install usalign`. Each step recomputes the comparison
+# itself; the comparison report never trusts or re-opens another step's JSON.
+apiVersion: moldesk.ai/v1alpha2
+kind: Workflow
+metadata:
+  name: tool-compare
+  version: 0.1.0
+spec:
+  inputs:
+    a:
+      value:
+        kind: file
+        semantic: structure
+        formats: [.pdb, .ent, .cif, .mmcif]
+    b:
+      value:
+        kind: file
+        semantic: structure
+        formats: [.pdb, .ent, .cif, .mmcif]
+  execution:
+    backend: local
+    cache: false
+    max_parallel: 1
+  steps:
+    - id: compare
+      uses: moldesk/structure-compare@1
+      with:
+        a: ${inputs.a}
+        b: ${inputs.b}
+      parameters:
+        chain_a: "A"
+        chain_b: "A"
+    - id: overlay
+      uses: moldesk/comparison-report@1
+      needs: [compare]
+      with:
+        a: ${inputs.a}
+        b: ${inputs.b}
+      parameters:
+        chain_a: "A"
+        chain_b: "A"
+        deviation_threshold: "2"

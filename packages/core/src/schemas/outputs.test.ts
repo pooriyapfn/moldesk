@@ -16,6 +16,7 @@ import { compareStructureFiles } from "../analysis/compare.js";
 import { fastaValidationEnvelope, validateFasta } from "../analysis/fasta.js";
 import { inspectStructureFile } from "../analysis/inspect.js";
 import { describeModel } from "../describe/describe.js";
+import { runLocalTool, toolRunEnvelope } from "../operations/run-tool-local.js";
 import { fetchStructure } from "../fetch/fetch.js";
 import { captured, usalignHome } from "../testSupport/usalign.js";
 import { ENVELOPE_KINDS, schemaForKind, validateEnvelope, type EnvelopeKind } from "./envelope.js";
@@ -97,6 +98,10 @@ beforeAll(async () => {
   const opts = { paths: getMoldeskPaths({ MOLDESK_HOME: path.join(dir, "fetch-home") }), endpoints: { pdb: endpoint, afdb: endpoint, uniprot: endpoint } };
   for (const spec of ["pdb:1M17", "afdb:P00533", "uniprot:P00533", "pdb:1M17"]) add("moldesk.fetch", await fetchStructure(spec, opts)); // the last one is a cache hit
 
+  for (const [id, params] of [["moldesk/metric-radius-of-gyration@1", {}], ["moldesk/metric-chain-summary@1", {}], ["moldesk/structure-analysis@2", {}], ["moldesk/extract-fasta@1", {}]] as const) {
+    add("moldesk.tool-run", toolRunEnvelope(await runLocalTool(id, { inputs: { structure: fx("1CRN.pdb") }, params, paths: getMoldeskPaths({ MOLDESK_HOME: path.join(dir, "tool-home") }) })));
+  }
+
   const report = { capturedAt: "2026-01-01T00:00:00.000Z", platform: "linux", arch: "x64", cpu: { model: "T", logicalCores: 8 }, memory: { totalBytes: 64 * 1024 ** 3 }, disk: { availableBytes: 500 * 1024 ** 3, path: "/tmp" }, appleSilicon: false, hostPython: { available: false }, docker: { available: false, running: false, gpuAccess: "unknown" }, nvidia: { available: false, gpus: [] } } as never;
   for (const name of ["boltz", "proteinmpnn", "bindcraft2"]) add("moldesk.model", await describeModel(name, { report, paths }));
 }, 120_000);
@@ -163,6 +168,12 @@ describe("the schemas reject drift", () => {
       (e) => (e.result.provenance.sha256 = "short"),
       (e) => (e.result.source = "pubchem"),
       (e) => (e.result.files = {}),
+    ],
+    "moldesk.tool-run": [
+      (e) => delete e.result.identity,
+      (e) => (e.result.identity.contractSha256 = "short"),
+      (e) => (e.result.status = "failed"),
+      (e) => (e.result.outputs = []),
     ],
     "moldesk.model": [
       (e) => delete e.result.capabilities,

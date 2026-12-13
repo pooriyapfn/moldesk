@@ -132,4 +132,26 @@ describe("runModel dynamic param defaults (resolveParamDefaults)", () => {
     expect(result.status).toBe("succeeded");
     expect(result.record.parameters.effective.num_seq_per_target).toBe(9);
   });
+
+  it("keeps default precedence and the single resolution unchanged when an input expectation is supplied", async () => {
+    const paths = tempPaths();
+    await installFixture(paths);
+    const inputPath = writeInputFixture(paths.home);
+    const bytes = fs.readFileSync(inputPath);
+    const { createHash } = await import("node:crypto");
+
+    const result = await runModel("proteinmpnn", inputPath, {
+      paths,
+      params: { num_seq_per_target: "9" },
+      expectedInput: { sha256: createHash("sha256").update(bytes).digest("hex"), sizeBytes: bytes.length },
+      runtimeProvider: fakeProvider((request) => {
+        writeSequenceOutput(request);
+        return { exitCode: 0, stdoutPath: path.join(request.cwd, "stdout.log"), stderrPath: path.join(request.cwd, "stderr.log") };
+      }),
+    });
+
+    expect(result.status).toBe("succeeded");
+    expect(result.record.parameters.supplied).toEqual({ num_seq_per_target: "9" });
+    expect(result.record.parameters.effective.num_seq_per_target).toBe(9);
+  });
 });

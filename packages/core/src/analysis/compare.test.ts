@@ -186,4 +186,35 @@ describe("compareStructureFiles errors", () => {
     await failing(compare(fx("1CRN.pdb"), fx("1CRN.pdb"), captured("crn-self.txt").replace(/TTCCPSIVARSNFNVCRLPGTPEAICATYTGCIIIPGATCPGDYAN/g, "TTCCPSIVARSNFNVCRLPGTPEAICATYTGCIIIPGATCPGDYAA")), "ALIGNMENT_MAPPING_MISMATCH");
     await failing(compare(fx("1CRN.pdb"), fx("3HZ7.pdb"), captured("crn-self.txt")), "ALIGNMENT_MAPPING_MISMATCH");
   });
+
+  it("honours cancellation before work, before spawn and after the process returns", async () => {
+    const pre = new AbortController();
+    pre.abort();
+    const s0 = stub(captured("crn-self.txt"));
+    await expect(compareStructureFiles(fx("1CRN.pdb"), fx("1CRN.pdb"), { paths, runner: s0.runner, signal: pre.signal })).rejects.toMatchObject({ code: "COMPARE_CANCELLED" });
+    expect(s0.calls).toHaveLength(0);
+
+    const late = new AbortController();
+    const runner: NonNullable<Parameters<typeof compareStructureFiles>[2]>["runner"] = async () => {
+      late.abort();
+      return { code: 0, stdout: captured("crn-self.txt"), stderr: "" };
+    };
+    await expect(compareStructureFiles(fx("1CRN.pdb"), fx("1CRN.pdb"), { paths, runner, signal: late.signal })).rejects.toMatchObject({ code: "COMPARE_CANCELLED" });
+  });
+
+  it("uses a verified executable only when its bytes still match, and never probes a compiler", async () => {
+    const exe = path.join(dir, "approved-usalign");
+    fs.writeFileSync(exe, "binary-v1", { mode: 0o755 });
+    const sha = (await import("node:crypto")).createHash("sha256").update("binary-v1").digest("hex");
+    const s1 = stub(captured("crn-self.txt"));
+    const ok = await compareStructureFiles(fx("1CRN.pdb"), fx("1CRN.pdb"), { paths: usalignHome(path.join(dir, "empty"), { installed: false }), runner: s1.runner, verifiedUsalign: { executable: exe, sha256: sha, version: "x" } });
+    expect(ok.result.rmsd).toBe(0);
+    expect(s1.calls[0]!.command).toBe(exe);
+    expect(s1.calls.every((c) => c.args[0] !== "--version")).toBe(true);
+
+    fs.writeFileSync(exe, "tampered");
+    const s2 = stub(captured("crn-self.txt"));
+    await expect(compareStructureFiles(fx("1CRN.pdb"), fx("1CRN.pdb"), { paths, runner: s2.runner, verifiedUsalign: { executable: exe, sha256: sha, version: "x" } })).rejects.toMatchObject({ code: "USALIGN_DAMAGED" });
+    expect(s2.calls).toHaveLength(0);
+  });
 });

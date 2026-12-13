@@ -1,6 +1,6 @@
 import { ENVELOPE_SCHEMA_VERSION, type AnalysisEnvelope } from "../schemas/envelope.js";
 import { VERSION } from "../version.js";
-import { resolveConfidence } from "./confidence.js";
+import { resolveConfidence, type ConfidenceDiscovery } from "./confidence.js";
 import { MOLSTAR_VERSION, parseStructure, type ParsedChain, type ParsedResidue, type ParsedStructure } from "./molstar-model.js";
 import { readStructureInput } from "./structure-input.js";
 
@@ -62,6 +62,8 @@ export const NO_CONFIDENCE_WARNING = {
 export interface AnalyzeOptions {
   /** The user states that the file's B-factor column holds pLDDT. */
   bfactorIsPlddt?: boolean;
+  /** Omitted = legacy-auto (current CLI behavior). */
+  confidenceDiscovery?: ConfidenceDiscovery;
 }
 
 export const round = (value: number, digits = 4): number => Number(value.toFixed(digits));

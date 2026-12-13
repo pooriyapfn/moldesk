@@ -13,6 +13,7 @@ import type {
   VerificationResult,
 } from "../index.js";
 import { collectGlobOutputs } from "../outputs.js";
+import { proteinmpnnOperation } from "./operation.js";
 
 /** Pinned to the manifest's modelVersion; protein_mpnn_run.py loads `<path_to_model_weights>/<model_name>.pt`. */
 const MODEL_NAME = "v_48_020";
@@ -31,6 +32,7 @@ const PARAMS: ParamDescriptor[] = [
 
 export const proteinmpnnAdapter: ModelAdapterDefinition = {
   modelName: "proteinmpnn",
+  operation: proteinmpnnOperation,
   params: PARAMS,
   async validateInput(inputPath: string): Promise<void> {
     if (!fs.existsSync(inputPath)) {

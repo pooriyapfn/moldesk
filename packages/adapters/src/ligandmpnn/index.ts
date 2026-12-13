@@ -13,6 +13,7 @@ import type {
   VerificationResult,
 } from "../index.js";
 import { collectGlobOutputs } from "../outputs.js";
+import { ligandmpnnOperation } from "./operation.js";
 
 const CHECKPOINT_TARGET = path.join("model_params", "ligandmpnn_v_32_010_25.pt");
 
@@ -28,6 +29,7 @@ const PARAMS: ParamDescriptor[] = [
 
 export const ligandmpnnAdapter: ModelAdapterDefinition = {
   modelName: "ligandmpnn",
+  operation: ligandmpnnOperation,
   params: PARAMS,
   async validateInput(inputPath: string): Promise<void> {
     if (!fs.existsSync(inputPath)) {

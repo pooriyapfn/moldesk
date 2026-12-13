@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import Ajv from "ajv";
 import { getMoldeskPaths, type RunOptions } from "@moldesk/runtime";
-import { scoreProteinInterface } from "./interface.js";
+import { scoreProteinInterface, scoreProteinInterfaceArtifacts } from "./interface.js";
 import { hashArtifact, resolveBoltzPredictionArtifacts } from "./boltz-artifacts.js";
 import { parseIpsaeOutput } from "./ipsae-output.js";
 import { mapBoltzProteinTokens } from "./interface-mapping.js";
@@ -38,6 +38,35 @@ describe("exact Boltz artifact identity", () => {
     await expect(resolveBoltzPredictionArtifacts(run)).rejects.toMatchObject({ code: "BOLTZ_ARTIFACT_MISMATCH" });
     const outside = path.join(tmp(), "link"); fs.symlinkSync(path.dirname(run.outputs[0].path), outside);
     await expect(hashArtifact(path.join(outside, path.basename(run.outputs[0].path)))).rejects.toMatchObject({ code: "BOLTZ_ARTIFACT_MISMATCH" });
+  });
+});
+describe("explicit-input scoring", () => {
+  async function explicit() {
+    const o = await options();
+    const dir = tmp();
+    const copy = (src: string, name: string) => { const dest = path.join(dir, name); fs.copyFileSync(src, dest); return hashArtifact(dest); };
+    const files = { structure: await copy(o.structure, "0.cif"), pae: await copy(o.pae, "0.npz"), confidence: await copy(o.confidence, "c.json"), plddt: await copy(o.plddt, "p.npz") };
+    const outputDir = path.join(dir, "score"); fs.mkdirSync(outputDir);
+    return { ...files, targetChain: "A", binderChain: "B", outputDir, paths: o.paths, runner,
+      dependency: { executable: "/tool/python", dir: "/tool", revision: "a".repeat(40), sourceSha256: "b".repeat(64) } };
+  }
+  it("scores files with arbitrary names and records the explicit association", async () => {
+    const e = await scoreProteinInterfaceArtifacts(await explicit());
+    expect(e.result.association).toBe("explicit-inputs");
+    expect(e.result.scores.ipsaeMax).toBe(0.5);
+    expect(e.result.artifacts.every((a) => /\.(json|txt|cif|npz)$/.test(a.path))).toBe(true);
+    expect(e.result.artifacts.some((a) => a.path.endsWith(".log") || a.path.endsWith(".pml"))).toBe(false);
+  });
+  it("does not weaken the legacy API's filename/run-record checks", async () => {
+    const x = await explicit();
+    await expect(scoreProteinInterface({ structure: x.structure.path, pae: x.pae.path, confidence: x.confidence.path, targetChain: "A", binderChain: "B", paths: x.paths, runner })).rejects.toMatchObject({ code: "BOLTZ_ARTIFACT_MISMATCH" });
+  });
+  it("rejects declared identities that differ from the bytes, a changed dependency, bad roles and cancellation", async () => {
+    const x = await explicit();
+    await expect(scoreProteinInterfaceArtifacts({ ...x, pae: { ...x.pae, sha256: "0".repeat(64) } })).rejects.toMatchObject({ code: "BOLTZ_ARTIFACT_MISMATCH" });
+    await expect(scoreProteinInterfaceArtifacts({ ...x, dependency: { ...x.dependency, revision: "c".repeat(40) } })).rejects.toMatchObject({ code: "IPSAE_DAMAGED" });
+    await expect(scoreProteinInterfaceArtifacts({ ...x, binderChain: "A" })).rejects.toMatchObject({ code: "INVALID_INTERFACE_ARGS" });
+    await expect(scoreProteinInterfaceArtifacts({ ...x, signal: AbortSignal.abort() })).rejects.toMatchObject({ code: "INTERFACE_CANCELLED" });
   });
 });
 describe("interface mapping and scoring", () => {

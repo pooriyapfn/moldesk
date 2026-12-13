@@ -1,0 +1,28 @@
+# Extract one FASTA record per polymer chain, then validate the generated file. The sequence file
+# stays a file value throughout; there is no conversion to an inline sequence and no record selection.
+apiVersion: moldesk.ai/v1alpha2
+kind: Workflow
+metadata:
+  name: tool-fasta
+  version: 0.1.0
+spec:
+  inputs:
+    structure:
+      value:
+        kind: file
+        semantic: structure
+        formats: [.pdb, .ent, .cif, .mmcif]
+  execution:
+    backend: local
+    cache: false
+    max_parallel: 1
+  steps:
+    - id: extract
+      uses: moldesk/extract-fasta@1
+      with:
+        structure: ${inputs.structure}
+    - id: validate
+      uses: moldesk/validate-fasta@1
+      needs: [extract]
+      with:
+        sequences: ${steps.extract.outputs.sequences}

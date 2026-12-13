@@ -15,6 +15,8 @@ import type {
   VerificationResult,
 } from "../index.js";
 import { collectGlobOutputs } from "../outputs.js";
+import { boltzOperation } from "./operation.js";
+import { boltzOperationRuntime } from "./operation-runtime.js";
 import { describeBoltzVisualization } from "./visualization.js";
 
 /**
@@ -114,8 +116,12 @@ function checkYamlJobStructure(inputPath: string, text: string): void {
   }
 }
 
+const COLD_IMPORT_TIMEOUT_MS = 180_000;
+
 export const boltzAdapter: ModelAdapterDefinition = {
   modelName: "boltz",
+  operation: boltzOperation,
+  operationRuntime: boltzOperationRuntime,
   params: PARAMS,
 
   async validateInput(inputPath: string): Promise<void> {
@@ -243,14 +249,16 @@ export const boltzAdapter: ModelAdapterDefinition = {
 
     const runner = context.runner ?? runCommand;
     const platform = context.platform ?? detectInstalledPlatform(context.modelDir);
+    // The first import in a freshly built venv compiles bytecode for torch and boltz and is far
+    // slower than later imports, so these probes get a cold-start budget.
     const flags = await runner(python, ["-c", `from boltz.main import predict
 p = next(p for p in predict.params if p.name == "write_full_pae")
 assert "--write_full_pae" in p.opts
 assert ("--no_write_full_pae" in p.secondary_opts) == ${platform === "darwin-arm64" ? "True" : "False"}
-assert p.default is ${platform === "darwin-arm64" ? "True" : "False"}`], { timeoutMs: 30_000 });
+assert p.default is ${platform === "darwin-arm64" ? "True" : "False"}`], { timeoutMs: COLD_IMPORT_TIMEOUT_MS });
     if (flags.code !== 0) return { passed: false, output: `Unsupported Boltz PAE flags: ${flags.stderr.trim()}` };
     const probe = platform === "darwin-arm64" ? MPS_PROBE : CUDA_PROBE;
-    const result = await runner(python, ["-c", probe], { timeoutMs: 60_000 });
+    const result = await runner(python, ["-c", probe], { timeoutMs: COLD_IMPORT_TIMEOUT_MS });
     if (result.code !== 0) return { passed: false, output: result.stderr.trim() };
 
     // The pinned CLI's --accelerator choices are baked in at build time (verified
@@ -258,7 +266,7 @@ assert p.default is ${platform === "darwin-arm64" ? "True" : "False"}`], { timeo
     // upgrade that silently drops "mps" from the installed CLI is caught by
     // install verification rather than surfacing only during a run.
     if (platform === "darwin-arm64") {
-      const help = await runner(boltzCli, ["predict", "--help"], { timeoutMs: 30_000 });
+      const help = await runner(boltzCli, ["predict", "--help"], { timeoutMs: COLD_IMPORT_TIMEOUT_MS });
       if (help.code !== 0 || !help.stdout.includes("mps")) {
         return { passed: false, output: `Installed boltz CLI does not advertise an "mps" --accelerator choice: ${(help.stdout || help.stderr).trim()}` };
       }

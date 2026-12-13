@@ -8,7 +8,7 @@ Read these files before editing:
 
 - `docs/adding-a-model.md`
 - `docs/model-system.md`
-- `docs/step4-execution-engine.md`
+- `docs/generic-model-runner.md`
 - `packages/adapters/src/index.ts`
 - `packages/adapters/src/catalog.ts`
 - `packages/adapters/src/proteinmpnn/index.ts`

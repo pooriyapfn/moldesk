@@ -668,3 +668,64 @@ describe("diffdockAdapter.verifyInstallation", () => {
     expect(result.output).toContain("incomplete");
   });
 });
+
+describe("diffdockAdapter.validateInput companion overlay", () => {
+  it("validates mapped managed files after the originals are removed, even for absolute references", async () => {
+    const orig = tempDir();
+    const managed = tempDir();
+    fs.writeFileSync(path.join(orig, "protein.pdb"), PDB_TEXT);
+    fs.writeFileSync(path.join(orig, "ligand.sdf"), SDF_TEXT);
+    const jobPath = path.join(managed, "job.json");
+    fs.writeFileSync(
+      jobPath,
+      JSON.stringify({ proteinPath: path.join(orig, "protein.pdb"), ligand: { path: path.join(orig, "ligand.sdf") } }),
+    );
+    const protein = path.join(managed, "protein.pdb");
+    const ligand = path.join(managed, "ligand.sdf");
+    fs.writeFileSync(protein, PDB_TEXT);
+    fs.writeFileSync(ligand, SDF_TEXT);
+    fs.rmSync(orig, { recursive: true, force: true });
+    await expect(
+      diffdockAdapter.validateInput(jobPath, {
+        companionInputs: [
+          { id: "protein", path: protein },
+          { id: "ligand", path: ligand },
+        ],
+      }),
+    ).resolves.toBeUndefined();
+    // omitted overlay keeps ordinary behavior (original is gone)
+    await expect(diffdockAdapter.validateInput(jobPath)).rejects.toMatchObject({ code: "INVALID_RUN_INPUT" });
+  });
+
+  it("rejects missing, extra and duplicate overlay IDs and still sniffs content", async () => {
+    const dir = tempDir();
+    const jobPath = writeJob(dir);
+    const protein = path.join(dir, "protein.pdb");
+    const ligand = path.join(dir, "ligand.sdf");
+    const call = (entries: Array<{ id: string; path: string }>) =>
+      diffdockAdapter.validateInput(jobPath, { companionInputs: entries });
+    await expect(call([{ id: "protein", path: protein }])).rejects.toMatchObject({ code: "INVALID_RUN_INPUT" });
+    await expect(
+      call([
+        { id: "protein", path: protein },
+        { id: "ligand", path: ligand },
+        { id: "extra", path: ligand },
+      ]),
+    ).rejects.toMatchObject({ code: "INVALID_RUN_INPUT" });
+    await expect(
+      call([
+        { id: "protein", path: protein },
+        { id: "protein", path: protein },
+        { id: "ligand", path: ligand },
+      ]),
+    ).rejects.toMatchObject({ code: "INVALID_RUN_INPUT" });
+    const bad = path.join(dir, "bad.pdb");
+    fs.writeFileSync(bad, "not a pdb\n");
+    await expect(
+      call([
+        { id: "protein", path: bad },
+        { id: "ligand", path: ligand },
+      ]),
+    ).rejects.toMatchObject({ code: "INVALID_RUN_INPUT" });
+  });
+});

@@ -1,0 +1,20 @@
+# The supplied BindCraft2 campaign JSON defines a bounded one-trajectory design against mutant pMHC.
+# A Linux CUDA installation of BindCraft2 is required.
+apiVersion: moldesk.ai/v1alpha2
+kind: Workflow
+metadata:
+  name: design-pmhc
+  version: 0.1.0
+spec:
+  inputs:
+    campaign:
+      value: { kind: file, semantic: model_input, formats: [.json] }
+  execution:
+    backend: local
+    cache: false
+    max_parallel: 1
+  steps:
+    - id: design
+      uses: moldesk/model/bindcraft2@1
+      with:
+        input: ${inputs.campaign}

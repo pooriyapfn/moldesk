@@ -46,6 +46,27 @@ const css =
 if (/@import|url\(\s*["']?(https?:|\/\/)/i.test(css)) throw new Error("viewer CSS references a remote resource");
 if (/<\/style/i.test(css)) throw new Error("viewer CSS contains </style");
 
+// Dedicated PNG renderer entry: same Viewer/Mol* bridge, no report shell. Inlined by the Node exporter.
+const png = await build({
+  entryPoints: [path.join(root, "src/browser/png.ts")],
+  bundle: true,
+  minify: true,
+  format: "iife",
+  target: "es2022",
+  platform: "browser",
+  jsx: "automatic",
+  write: false,
+  outdir: out,
+  legalComments: "none",
+  define: { "process.env.NODE_ENV": '"production"', "process.env.DEBUG": "false" },
+  loader: { ".css": "empty" },
+  logLevel: "warning",
+});
+let rendererJs = png.outputFiles.find((f) => f.path.endsWith(".js")).text;
+rendererJs = rendererJs.replace(/<\/(script)/gi, "<\\/$1").replace(/<!--/g, "<\\!--");
+if (/<\/script/i.test(rendererJs)) throw new Error("PNG renderer bundle still contains </script");
+writeFileSync(path.join(out, "png.js"), rendererJs);
+
 writeFileSync(path.join(out, "viewer.js"), js);
 writeFileSync(path.join(out, "viewer.css"), css);
 
@@ -61,6 +82,7 @@ writeFileSync(
       compatible: { envelopeVersions: [1], schemaVersions: [1] },
       assets,
       bundleSha256,
+      renderer: { "png.js": sha(rendererJs) },
     },
     null,
     2,

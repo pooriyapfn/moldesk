@@ -11,6 +11,7 @@ export const ENVELOPE_KINDS = [
   "moldesk.interface",
   "moldesk.fetch",
   "moldesk.model",
+  "moldesk.tool-run",
 ] as const;
 
 export type EnvelopeKind = (typeof ENVELOPE_KINDS)[number];

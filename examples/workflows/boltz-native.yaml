@@ -1,0 +1,28 @@
+# Native Boltz prediction from a Boltz job file (.yaml or .fasta). Every output collection of the
+# operation (structures, confidence, affinity, pae, plddt) is kept with its verified groups.
+# A many-valued structure collection is intentionally NOT chained into a single-structure analysis
+# step: selecting one item from a collection is outside this language version. For a single
+# sequence in, single structure out, use boltz-analysis.yaml (moldesk.ai/v1alpha1).
+apiVersion: moldesk.ai/v1alpha2
+kind: Workflow
+metadata:
+  name: boltz-native
+  version: 0.1.0
+spec:
+  inputs:
+    job:
+      value:
+        kind: file
+        semantic: model_input
+        formats: [.yaml, .yml, .fasta]
+  execution:
+    backend: local
+    cache: true
+    max_parallel: 1
+  steps:
+    - id: predict
+      uses: moldesk/model/boltz@1
+      with:
+        input: ${inputs.job}
+      parameters:
+        diffusion_samples: "1"

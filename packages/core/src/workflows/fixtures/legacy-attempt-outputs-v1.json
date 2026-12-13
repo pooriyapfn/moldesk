@@ -1,0 +1,11 @@
+{
+  "outputs": {
+    "structure": {
+      "type": "protein_structure",
+      "format": "pdb",
+      "relativePath": "steps/import/attempt-1/outputs/structure.pdb",
+      "sha256": "42199a30a0701864a2a5cc76cd7f35cc544cd0e65fbcf63e03c166543249b811",
+      "sizeBytes": 49491
+    }
+  }
+}

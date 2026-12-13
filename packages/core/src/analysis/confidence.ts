@@ -3,6 +3,13 @@ import path from "node:path";
 import type { ParsedChain, ParsedResidue, ParsedStructure } from "./molstar-model.js";
 import type { StructureInput } from "./structure-input.js";
 
+/**
+ * `legacy-auto` (default) also looks for the MoleculeDesk run that produced the file in parent
+ * directories and reads sibling confidence JSON. `declared-only` uses only the file itself and
+ * the explicit B-factor statement; it never reads anything outside the declared structure.
+ */
+export type ConfidenceDiscovery = "legacy-auto" | "declared-only";
+
 export type ConfidenceSource = "modelcif" | "moldesk-run" | "user-flag";
 
 export interface Confidence {
@@ -66,7 +73,7 @@ function findRunOutput(input: StructureInput): { model: string; outputId: string
 export function resolveConfidence(
   input: StructureInput,
   parsed: ParsedStructure,
-  options: { bfactorIsPlddt?: boolean },
+  options: { bfactorIsPlddt?: boolean; confidenceDiscovery?: ConfidenceDiscovery },
 ): Confidence | undefined {
   const local = parsed.modelcifPlddt;
   if (local) {
@@ -80,7 +87,7 @@ export function resolveConfidence(
   const bfactor = (chain: ParsedChain, residue: ParsedResidue): number | null =>
     chain.entityType === "polymer" ? residue.bfactor : null;
 
-  const run = findRunOutput(input);
+  const run = options.confidenceDiscovery === "declared-only" ? undefined : findRunOutput(input);
   if (run && run.model === "boltz" && run.outputId === "structures") {
     const match = BOLTZ_STRUCTURE.exec(path.basename(input.path));
     const summary = match

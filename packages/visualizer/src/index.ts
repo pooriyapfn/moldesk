@@ -1,6 +1,25 @@
 // Node APIs. Never loads the browser bundle as code; it is only read as text.
 export * from "./contract.js";
-export { BundleError, loadBundle, sha256Hex, type BundleMetadata, type ViewerBundle } from "./bundle.js";
+export {
+  BundleError,
+  loadBundle,
+  loadRendererBundle,
+  sha256Hex,
+  type BundleMetadata,
+  type RendererBundle,
+  type ViewerBundle,
+} from "./bundle.js";
+export {
+  MAX_PNG_PIXELS,
+  PngRenderError,
+  decodePngPixels,
+  renderStructurePng,
+  validatePngBytes,
+  type PngBackground,
+  type PngRepresentation,
+  type RenderStructurePngOptions,
+  type RenderStructurePngResult,
+} from "./png.js";
 export {
   buildEnvelope,
   createReport,

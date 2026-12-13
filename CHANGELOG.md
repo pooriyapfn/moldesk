@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.0.10] - 2026-12-12
+
+### Added
+
+- Declarative YAML workflows (`moldesk.ai/v1alpha2`) with `moldesk workflow schema|validate|plan|approve|run|status|artifacts|resume|cancel`, durable SQLite-backed runs, one-use terminal approval receipts, crash recovery, and retention hardening.
+- Loopback Studio (`moldesk studio`) with core-owned workflow plan inspection and approval.
+- Shared operation contracts (`docs/operation-contracts.md`, `docs/tool-catalog.md`) and generic model/tool execution (`moldesk tools list|describe|run`, `moldesk export png`), including 22 registered tools (such as `moldesk/assay-ranking@1`, structure analysis/metrics, FASTA, comparison, ipSAE scoring, fetch, HTML reports, and PNG export).
+- Workflow showcase examples under `examples/workflows/showcase/` and updated agent skill documentation (`plugins/moldesk`).
+- PAE/ipSAE binder evaluation (`moldesk score interface`), Boltz PAE outputs, and binder campaign support.
+- Competitions directory on the website synced from Bio Challenges, plus Workflows and Studio sections.
+- Provisional Runpod `cloud` block in `models/bindcraft2/manifest.yaml` (not yet validated live) with TypeScript campaign result validation (`packages/adapters/src/bindcraft2/results.ts`).
+
+### Fixed
+
+- Increased Boltz cold-import verification timeout to 180s (`packages/adapters/src/boltz/index.ts`).
+- Diverted Mol* CIF/PDB parser `console.log` calls during structure parsing so malformed inputs do not corrupt `--json` stdout (`packages/core/src/analysis/molstar-model.ts`).
+
+## [0.0.1 – 0.0.9]
+
 ### Changed
 
 - Boltz-2, DiffDock-L, OpenDDE Preview, ProteinMPNN and LigandMPNN are now `available` (were `beta`);

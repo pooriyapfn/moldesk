@@ -10,7 +10,7 @@ import { MoldeskError } from "../errors.js";
  */
 export const RELEASED_WORKER_BUNDLE: WorkerBundle | undefined = {
   url: "https://github.com/pooriyapfn/moldesk/releases/download/v0.0.10/worker.tar",
-  sha256: "200921ff4ae4803673d1dc908f19c43524b254b261608ea2401993852dd62cea",
+  sha256: "8d3974f3d48f88cc7a323bbf184fed6dee0007fcff61532aa69f9b45076b5714",
 };
 
 /**

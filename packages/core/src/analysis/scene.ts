@@ -6,7 +6,7 @@ import path from "node:path";
 import { REPORT_LIMITS, type MolecularSelection, type ResidueRef, type SceneComponent } from "@moldesk/visualizer";
 import { MoldeskError } from "../errors.js";
 import { parseSelector, type Selector } from "../schemas/selector.js";
-import { resolveConfidence } from "./confidence.js";
+import { resolveConfidence, type ConfidenceDiscovery } from "./confidence.js";
 import { matches, selectorNoMatch } from "./inspect.js";
 import { parseStructure } from "./molstar-model.js";
 import { readStructureInput } from "./structure-input.js";
@@ -159,7 +159,12 @@ function tooMany(what: string): MoldeskError {
 }
 
 /** Turns a view spec into the scene components for one structure file. */
-export async function buildSceneComponents(file: string, spec: ViewSpec, structureId = "structure-1"): Promise<SceneComponent[]> {
+export async function buildSceneComponents(
+  file: string,
+  spec: ViewSpec,
+  structureId = "structure-1",
+  options: { confidenceDiscovery?: ConfidenceDiscovery } = {},
+): Promise<SceneComponent[]> {
   const input = readStructureInput(file);
   const parsed = await parseStructure(input);
   const components: SceneComponent[] = [];
@@ -169,7 +174,10 @@ export async function buildSceneComponents(file: string, spec: ViewSpec, structu
     // No color: the viewer colors by chain.
     components.push({ id: "base", structureId, selection: { kind: "all" }, label: "Structure", representation: "cartoon" });
   } else {
-    const confidence = resolveConfidence(input, parsed, { bfactorIsPlddt: spec.bfactorIsPlddt });
+    const confidence = resolveConfidence(input, parsed, {
+      bfactorIsPlddt: spec.bfactorIsPlddt,
+      ...(options.confidenceDiscovery ? { confidenceDiscovery: options.confidenceDiscovery } : {}),
+    });
     if (!confidence) {
       throw new MoldeskError({
         code: "PLDDT_UNAVAILABLE",
@@ -279,5 +287,51 @@ export function resolveViewRequest(request: ViewRequest): { file: string; view?:
       bfactorIsPlddt: request.bfactorIsPlddt,
       components: highlights.map((selector, i) => ({ selector, ...(colors.length > 0 ? { color: colors.length === 1 ? colors[0] : colors[i] } : {}) })),
     },
+  };
+}
+
+export interface ToolViewParameters {
+  colorBy: ColorBy;
+  label: boolean;
+  bfactorIsPlddt: boolean;
+}
+
+/**
+ * Build the view for a workflow tool from an optional declared scene file and the effective typed
+ * parameters. The scene is parsed with the existing grammar; it may not name a structure (the declared
+ * structure input is the only structure) and its global settings never override the effective parameters
+ * that were planned and approved. Components (highlights) come from the scene.
+ */
+export function resolveToolViewSpec(
+  sceneText: string | undefined,
+  effective: ToolViewParameters,
+): { view: ViewSpec; warnings: Array<{ code: string; message: string }> } {
+  const warnings: Array<{ code: string; message: string }> = [];
+  let scene: SceneFile = { components: [] };
+  if (sceneText !== undefined) {
+    let json: unknown;
+    try {
+      json = JSON.parse(sceneText);
+    } catch (error) {
+      throw invalidScene(`The scene input is not valid JSON: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    scene = parseSceneFile(json);
+    if (scene.structure !== undefined) {
+      throw invalidScene('scene.structure is not allowed for workflow tools: the declared structure input is the only structure.');
+    }
+    const overridden: string[] = [];
+    if (scene.colorBy !== undefined && scene.colorBy !== effective.colorBy) overridden.push("colorBy");
+    if (scene.label !== undefined && scene.label !== effective.label) overridden.push("label");
+    if (scene.bfactorIsPlddt !== undefined && scene.bfactorIsPlddt !== effective.bfactorIsPlddt) overridden.push("bfactorIsPlddt");
+    if (overridden.length > 0) {
+      warnings.push({
+        code: "SCENE_GLOBAL_OVERRIDDEN",
+        message: `The scene's ${overridden.join(", ")} differ from the effective tool parameters; the parameters take precedence.`,
+      });
+    }
+  }
+  return {
+    view: { colorBy: effective.colorBy, label: effective.label, bfactorIsPlddt: effective.bfactorIsPlddt, components: scene.components },
+    warnings,
   };
 }

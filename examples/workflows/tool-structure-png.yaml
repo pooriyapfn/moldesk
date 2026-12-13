@@ -1,0 +1,30 @@
+# Render a structure to a PNG of the molecular viewport with the real Mol* renderer. Needs a local
+# Chrome or Chromium (MoleculeDesk never downloads a browser; set MOLDESK_CHROMIUM_PATH to an absolute
+# path if it is not in a standard location). Rendering is offline: the page has no network access.
+# Pixels are not promised identical across browser, platform or GPU versions, so results are not cached.
+apiVersion: moldesk.ai/v1alpha2
+kind: Workflow
+metadata:
+  name: tool-structure-png
+  version: 0.1.0
+spec:
+  inputs:
+    structure:
+      value:
+        kind: file
+        semantic: structure
+        formats: [.pdb, .cif, .mmcif]
+  execution:
+    backend: local
+    cache: false
+    max_parallel: 1
+  steps:
+    - id: render
+      uses: moldesk/structure-png@1
+      with:
+        structure: ${inputs.structure}
+      parameters:
+        width: "1200"
+        height: "900"
+        representation: cartoon
+        background: white

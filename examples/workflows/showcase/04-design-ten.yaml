@@ -1,0 +1,24 @@
+# Design ten sequences for a single-chain protein backbone. Select a sampled FASTA record,
+# refold using 02-predict-fold.yaml, and align to the original backbone using stages/compare-fold.yaml.
+apiVersion: moldesk.ai/v1alpha2
+kind: Workflow
+metadata:
+  name: design-ten
+  version: 0.1.0
+spec:
+  inputs:
+    backbone:
+      value: { kind: file, semantic: structure, formats: [.pdb] }
+  execution:
+    backend: local
+    cache: false
+    max_parallel: 1
+  steps:
+    - id: design
+      uses: moldesk/model/proteinmpnn@1
+      with:
+        input: ${inputs.backbone}
+      parameters:
+        num_seq_per_target: "10"
+        sampling_temp: "0.1"
+        seed: "101"

@@ -1,0 +1,82 @@
+{
+  "schemaVersion": 1,
+  "workflowSha256": "36cb73f3e57ab92237b553b9f35df1300917016f9ff5ae39fde9aae38397af02",
+  "planId": "ac51015f43ee4949ea9e01583c54cd19c8226b2d985330803523ddd86ab1c283",
+  "inputs": {
+    "structure": {
+      "type": "structure_file",
+      "value": "/repo/packages/visualizer/test/fixtures/1CRN.pdb",
+      "format": "pdb",
+      "sizeBytes": 49491,
+      "sha256": "42199a30a0701864a2a5cc76cd7f35cc544cd0e65fbcf63e03c166543249b811"
+    }
+  },
+  "steps": [
+    {
+      "id": "import",
+      "uses": "moldesk/import-structure@1",
+      "operationVersion": 1,
+      "needs": [],
+      "bindings": [
+        {
+          "input": "file",
+          "type": "structure_file",
+          "source": {
+            "kind": "input",
+            "name": "structure"
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "name": "structure",
+          "type": "protein_structure"
+        }
+      ]
+    },
+    {
+      "id": "analyze",
+      "uses": "moldesk/structure-analysis@1",
+      "operationVersion": 1,
+      "needs": [
+        "import"
+      ],
+      "bindings": [
+        {
+          "input": "structure",
+          "type": "protein_structure",
+          "source": {
+            "kind": "step",
+            "stepId": "import",
+            "output": "structure"
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "name": "report",
+          "type": "json"
+        }
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "from": "import",
+      "to": "analyze"
+    }
+  ],
+  "requirements": [
+    {
+      "stepId": "import",
+      "backend": "local",
+      "operationVersion": 1
+    },
+    {
+      "stepId": "analyze",
+      "backend": "local",
+      "operationVersion": 1
+    }
+  ],
+  "diagnostics": []
+}

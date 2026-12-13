@@ -15,6 +15,8 @@ export interface BundleMetadata {
   compatible: { envelopeVersions: number[]; schemaVersions: number[] };
   assets: Record<(typeof ASSET_NAMES)[number], string>;
   bundleSha256: string;
+  /** Digests of the dedicated PNG renderer, present once built. Not part of `bundleSha256` (report identity is unchanged). */
+  renderer?: { "png.js": string };
 }
 
 export interface ViewerBundle {
@@ -70,4 +72,26 @@ export function loadBundle(assetsDir: string = defaultAssetsDir()): ViewerBundle
     throw new BundleError("Viewer assets were built for a different report template");
   }
   return { metadata, js, css };
+}
+
+export interface RendererBundle {
+  metadata: BundleMetadata;
+  js: string;
+  /** The verified report stylesheet the page is styled with. */
+  css: string;
+  sha256: string;
+}
+
+/** Loads and verifies the PNG renderer script. Reports never include or depend on it. */
+export function loadRendererBundle(assetsDir: string = defaultAssetsDir()): RendererBundle {
+  const bundle = loadBundle(assetsDir);
+  let js: string;
+  try {
+    js = readFileSync(path.join(assetsDir, "png.js"), "utf8");
+  } catch {
+    throw new BundleError("Could not read the PNG renderer asset");
+  }
+  const sha256 = sha256Hex(js);
+  if (bundle.metadata.renderer?.["png.js"] !== sha256) throw new BundleError("The PNG renderer does not match its recorded digest");
+  return { metadata: bundle.metadata, js, css: bundle.css, sha256 };
 }

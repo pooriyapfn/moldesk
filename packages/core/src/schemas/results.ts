@@ -127,6 +127,73 @@ const requirement = oneOf("required", "recommended", "unsupported");
 const reason = object({ code: string, severity: oneOf("info", "warning", "error"), message: string }, { remediation: string });
 const status = oneOf("compatible", "warning", "unsupported");
 const parameterValue: Schema = { type: ["string", "number", "boolean"] };
+const fileSemantic = oneOf("model_input", "structure", "ligand_structure", "sequence", "json", "table", "array", "artifact");
+const extension: Schema = { type: "string", pattern: "^\\.[a-z0-9][a-z0-9_-]*$" };
+const valueDescriptor: Schema = {
+  anyOf: [
+    object({ kind: { const: "file" }, semantic: fileSemantic, formats: array(extension) }, { containsProtein: { const: true } }),
+    object({ kind: { const: "value" }, semantic: oneOf("protein_sequence", "json") }),
+  ],
+};
+const contractParameter = object(
+  { name: string, type: oneOf("string", "number", "boolean") },
+  { required: boolean, default: parameterValue, min: number, max: number, integer: boolean, enum: array({ type: ["string", "number"] }), description: string, randomDefault: boolean },
+);
+const policies = object({
+  cache: { anyOf: [object({ mode: { const: "disabled" }, reason: string }), object({ mode: { const: "content-addressed" }, identity: array(string) })] },
+  recovery: object({ interruptedAttempt: oneOf("restart", "block"), completedOutputs: { const: "verify-before-reuse" }, retry: { const: "manual" } }),
+  cancellation: { const: "propagate-signal" },
+  artifacts: object({ confinement: string, integrity: string, associations: string }),
+});
+const operationContract = object(
+  {
+    schemaVersion: { const: 1 },
+    id: string,
+    summary: string,
+    kind: { const: "model" },
+    model: object({ name: string, modelVersion: string, adapterVersion: string }),
+    execution: object({ backend: { const: "local" }, runner: { const: "runModel" }, runtime: { const: "python" } }),
+    requirements: object({ installation: { const: "ready" } }),
+    inputs: array(object({ name: string, value: valueDescriptor, required: boolean })),
+    outputs: array(
+      object(
+        { name: string, value: valueDescriptor, minItems: integer, source: { type: "object" } },
+        { maxItems: integer },
+      ),
+    ),
+    parameters: array(contractParameter),
+    parameterDefaults: object(
+      { dynamic: array(string), random: array(string), resolution: { const: "execution-preflight" } },
+      { byPlatform: { type: "object", additionalProperties: { type: "object", additionalProperties: parameterValue } } },
+    ),
+    companions: object({ discovery: oneOf("none", "adapter-hook"), scope: string, snapshot: string, identity: string }),
+    policies,
+  },
+);
+const toolParameterRule: Schema = {
+  anyOf: [
+    object({ kind: { const: "nonempty" }, parameter: string }),
+    object({ kind: { const: "distinct" }, parameters: { type: "array", items: string, minItems: 2, maxItems: 2 } }),
+    object({ kind: { const: "exclusive-minimum" }, parameter: string, value: number }),
+    object({ kind: { const: "forbids-when" }, parameter: string, equals: parameterValue, forbidden: { type: "array", items: string, minItems: 1 } }),
+  ],
+};
+const toolOperationContract = object(
+  {
+    ...Object.fromEntries(
+      Object.entries((operationContract as { properties: Record<string, Schema> }).properties).filter(([key]) => key !== "model"),
+    ),
+    kind: { const: "tool" },
+    execution: object({ backend: { const: "local" }, runner: { const: "core-tool" }, handler: string }),
+    requirements: {
+      anyOf: [
+        object({ installation: { const: "none" } }),
+        object({ installation: { const: "tool-dependencies" }, dependencies: { type: "array", minItems: 1, items: object({ id: string }) } }),
+      ],
+    },
+  },
+  { effects: object({ network: oneOf("none", "public-read") }), parameterRules: array(toolParameterRule) },
+);
 const modelResult = object(
   {
     name: string,
@@ -148,6 +215,9 @@ const modelResult = object(
           min: number,
           max: number,
           enum: array({ type: ["string", "number"] }),
+          integer: boolean,
+          randomDefault: boolean,
+          defaultResolution: oneOf("static", "execution-preflight"),
           description: string,
         },
       ),
@@ -174,6 +244,32 @@ const modelResult = object(
     homepage: string,
     source: object({ repository: string, revision: string }),
     adapterVerification: object({ lastVerifiedAt: string, platforms: array(string) }, { notes: string }),
+    operation: operationContract,
+    workflowApiVersions: array(string),
+  },
+);
+
+const toolArtifact = object({ id: string, path: string, sha256, sizeBytes: integer, format: string, relativePath: string });
+const toolRunResult = object(
+  {
+    operationId: string,
+    status: { const: "succeeded" },
+    identity: object({
+      contractSha256: sha256,
+      definitionSha256: sha256,
+      implementationVersion: string,
+      dependencies: array(object({ id: string, kind: oneOf("managed-tool", "browser", "bundle"), version: string, fingerprint: sha256 })),
+      effects: object({ network: oneOf("none", "public-read") }),
+    }),
+    parameters: object({ supplied: { type: "object" }, effective: { type: "object" } }),
+    inputs: { type: "object" },
+    outputs: { type: "object", additionalProperties: array(toolArtifact) },
+    groups: array(object({ id: string, key: { type: "object" }, members: array(object({ role: string, artifact: toolArtifact })) })),
+    outputDirectory: string,
+  },
+  {
+    logs: object({}, { stdout: string, stderr: string }),
+    timing: object({ startedAt: string, finishedAt: string, durationMs: number }),
   },
 );
 
@@ -185,4 +281,5 @@ export const RESULT_SCHEMAS: Record<string, Schema> = {
   "moldesk.interface": interfaceResult,
   "moldesk.fetch": fetchResult,
   "moldesk.model": modelResult,
+  "moldesk.tool-run": toolRunResult,
 };

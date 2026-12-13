@@ -3,13 +3,18 @@ import { describeModel, MoldeskError, type ModelParameter, type RuntimeKind } fr
 import { reportFailure } from "../utils/report-errors.js";
 
 function parameterLine(p: ModelParameter): string {
+  const kind = p.integer ? "integer" : p.type;
   const range = p.enum ? p.enum.join("|") : [p.min !== undefined ? `min ${p.min}` : "", p.max !== undefined ? `max ${p.max}` : ""].filter(Boolean).join(", ");
-  const defaults = p.defaultsByPlatform
+  const defaults = p.randomDefault
+    ? "default: random per run (resolved at execution)"
+    : p.defaultsByPlatform
     ? `default by platform: ${Object.entries(p.defaultsByPlatform).map(([platform, v]) => `${v} on ${platform}`).join(", ")}`
     : p.default !== undefined
       ? `default ${p.default}`
-      : "no default";
-  return `  --param ${p.name}=<${p.type}>${p.required ? " (required)" : ""}${range ? ` [${range}]` : ""}  ${defaults}${p.description ? `. ${p.description}` : ""}`;
+      : p.defaultResolution === "execution-preflight"
+        ? "default resolved at execution"
+        : "no default";
+  return `  --param ${p.name}=<${kind}>${p.required ? " (required)" : ""}${range ? ` [${range}]` : ""}  ${defaults}${p.description ? `. ${p.description}` : ""}`;
 }
 
 export function registerDescribeCommand(program: Command): void {

@@ -139,6 +139,22 @@ describe("moldesk compare", () => {
       expect(JSON.parse(out[0])).toMatchObject({ status: "error", code: "INVALID_COMPARE_ARGS" });
       expect(process.exitCode).toBe(2);
       expect(calls).toBe(0);
+
+      // The legacy command keeps its historical upper limit of 100 angstrom.
+      out.length = 0;
+      process.exitCode = undefined;
+      await run(CRN, CRN, "--report", path.join(dir, "big.html"), "--deviation-threshold", "101", "--json");
+      expect(JSON.parse(out[0])).toMatchObject({ status: "error", code: "INVALID_COMPARE_ARGS" });
+      expect(calls).toBe(0);
+      expect(fs.existsSync(path.join(dir, "big.html"))).toBe(false);
+
+      // ...and its lower bound: 0 is rejected (the versioned tool accepts it, the legacy command does not).
+      out.length = 0;
+      process.exitCode = undefined;
+      await run(CRN, CRN, "--report", path.join(dir, "zero.html"), "--deviation-threshold", "0", "--json");
+      expect(JSON.parse(out[0])).toMatchObject({ status: "error", code: "INVALID_COMPARE_ARGS" });
+      expect(calls).toBe(0);
+      expect(fs.existsSync(path.join(dir, "zero.html"))).toBe(false);
       expect(fs.readFileSync(existing, "utf8")).toBe("keep");
     });
   });
