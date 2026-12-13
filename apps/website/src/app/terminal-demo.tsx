@@ -5,12 +5,12 @@ const examples: Record<InstallTarget, { prompt?: string; lines: string[] }> = {
     lines: ["$ moldesk install boltz", "✓ Boltz installed successfully", "", "$ moldesk run boltz --input protein.yaml", "✓ Prediction completed", "✓ Protein structure saved", "", "$ moldesk studio", "✓ Open Studio to view your 3D structure"],
   },
   codex: {
-    prompt: "Build a reproducible MoleDesk workflow to predict and analyze a protein structure using Boltz. Validate the YAML before running it.",
-    lines: ["✓ MoleDesk skill loaded", "✓ Workflow generated: protein-analysis.yaml", "✓ Workflow validated · 2 steps", "✓ Ready to execute"],
+    prompt: "Build a reproducible MoleculeDesk workflow to predict and analyze a protein structure using Boltz. Validate the YAML before running it.",
+    lines: ["✓ MoleculeDesk skill loaded", "✓ Workflow generated: protein-analysis.yaml", "✓ Workflow validated · 2 steps", "✓ Ready to execute"],
   },
   claude: {
-    prompt: "Use MoleDesk to create a workflow that predicts a protein structure with Boltz, analyzes the results, and opens it in Studio.",
-    lines: ["✓ MoleDesk skill loaded", "✓ Workflow generated: protein-analysis.yaml", "✓ Workflow validated · 2 steps", "✓ Ready to execute"],
+    prompt: "Use MoleculeDesk to create a workflow that predicts a protein structure with Boltz, analyzes the results, and opens it in Studio.",
+    lines: ["✓ MoleculeDesk skill loaded", "✓ Workflow generated: protein-analysis.yaml", "✓ Workflow validated · 2 steps", "✓ Ready to execute"],
   },
 };
 

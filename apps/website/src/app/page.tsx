@@ -74,7 +74,7 @@ export default function Home() {
         <div className="mx-auto w-full max-w-[1240px] px-8 py-14">
           <h2 className="text-2xl font-semibold tracking-tight">From models to complete workflows</h2>
           <p className="mt-3 max-w-2xl leading-relaxed text-muted">
-            Go beyond single predictions. Connect molecular AI models, automate experiments, and explore results in MoleDesk Studio.
+            Go beyond single predictions. Connect molecular AI models, automate experiments, and explore results in MoleculeDesk Studio.
           </p>
           <p className="mt-6 text-sm font-semibold">Explore the documentation:</p>
           <div className="mt-3 flex flex-col gap-3 text-sm">
@@ -84,8 +84,8 @@ export default function Home() {
             <Link href="/docs/agent-skills" className="text-accent hover:underline">
               Build a molecular AI workflow with Claude Code →
             </Link>
-            <Link href="/docs/cli-usage" className="text-accent hover:underline">
-              Visualize and inspect results in MoleDesk Studio →
+            <Link href="/docs/guides/workflows-and-studio" className="text-accent hover:underline">
+              Visualize and inspect results in MoleculeDesk Studio →
             </Link>
           </div>
         </div>

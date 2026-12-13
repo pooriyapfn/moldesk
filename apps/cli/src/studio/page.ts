@@ -8,7 +8,7 @@ export function studioPage(session: string): string {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MoleDesk Studio</title>
+<title>MoleculeDesk Studio</title>
 <style>
   :root {
     color-scheme: light dark;
@@ -87,7 +87,7 @@ export function studioPage(session: string): string {
 </head>
 <body>
 <header>
-  <h1>MoleDesk Studio</h1>
+  <h1>MoleculeDesk Studio</h1>
   <div class="workspace" id="workspace">Loading workspace…</div>
 </header>
 <main>

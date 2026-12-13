@@ -108,6 +108,24 @@ moldesk export png 1CRN.pdb --output crambin.png --width 1600 --height 1200 --ba
 
 Options: `--representation cartoon|sticks|surface`, `--color-by chain|plddt`, `--background white|black|transparent`, `--no-ligands`, `--water`, `--scene <file>` and `--bfactor-is-plddt`. Pixels are not guaranteed identical across browsers, platforms or GPUs.
 
+## `moldesk workflow`
+
+Validates, plans and runs declarative YAML workflows that chain steps such as structure import, Boltz-2 prediction and structure analysis.
+
+```bash
+moldesk workflow schema --json                          # JSON Schema and registered operations
+moldesk workflow validate workflow.yaml --json
+moldesk workflow plan workflow.yaml --input structure=protein.pdb --json
+moldesk workflow approve <planId> --json                # asks you to confirm in a terminal
+moldesk workflow run <approvalId> --json
+moldesk workflow status <runId> --json
+moldesk workflow artifacts <runId> --json
+moldesk workflow resume <runId> --json
+moldesk workflow cancel <runId> --json
+```
+
+A validation or planning error exits with code `2` and lists each diagnostic with its code, field path, line and column. See [Build your first workflow](/docs/guides/workflows-and-studio) for a full walkthrough.
+
 ## `moldesk studio --workspace <dir>`
 
 Opens a loopback-only Studio for declarative YAML workflows. It uses the same plan and run services as the CLI, shows the resolved plan and read-only DAG, streams run events, and serves artifact downloads and offline structure previews.
